@@ -430,7 +430,7 @@ fn anyone_executes_a_scheduled_release_from_not_before() {
     fixture.client.execute(&grant.pid, &grant.award, &release);
     fixture.env.mock_all_auths();
 
-    assert_eq!(fixture.env.auths(), []);
+    assert_eq!(fixture.auths(), []);
     assert_eq!(
         fixture.emitted(),
         [fixture.event(events::Executed {

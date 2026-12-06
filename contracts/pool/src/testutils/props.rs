@@ -852,7 +852,7 @@ impl World {
         self.cache.take();
         let events = self.env().events().all().events().to_vec();
         let tried = self.transfers_tried();
-        let auths = self.env().auths().len();
+        let auths = self.fixture.auths().len();
         if result.is_ok() {
             for track in tracks {
                 self.track(track);
