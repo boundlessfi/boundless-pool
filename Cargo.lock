@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "boundless-pool"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "proptest",
  "serde_json",

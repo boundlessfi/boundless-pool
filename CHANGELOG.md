@@ -2,10 +2,25 @@
 
 All notable changes to this contract. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Each version is an in-place upgrade at the same address; storage keys are only ever added.
 
-## Unreleased
+## 3.4.0 - Unreleased
+
+### Added
+
+- A guardian, set by the admin after the timelock, that can cancel a pending upgrade, admin change or Resolver change, and lift a stop. It cannot move money or change configuration.
+- `expire_settlement`: anyone can expire a settlement that was not executed within 30 days of becoming executable.
+- A `fee_deferred` event when a fee is kept for the fee account instead of paid to it.
+- Testnet builds carry `network` = `testnet` and a second `bldopt`, `--features=testnet`, in their meta.
 
 ### Changed
 
+- A new admin can accept only after the timelock, and a Resolver change takes effect 48 hours after `set_resolver`.
+- A stop can be renewed only while a guardian is in force.
+- A settlement executes only within 30 days of its `executable_at`.
+- `create_pool` refuses a `settle_by` more than three years ahead, and the Resolver can extend `settle_by` by at most a year past the original date, and not during a stop.
+- Registering a token checks its issuer against the token's name.
+- Refunds, the cancel residual and fees ask the token first whether the receiver can be paid, as payouts already did; one that can't be paid is held, kept open or deferred.
+- Award ids whose first byte is `0xFF` are reserved for settlements.
+- An upgrade back to events 1.8.0's Wasm is refused once the contract has been funded.
 - The release Wasm is the same whether it is built on amd64 or arm64, and a release fails if the two differ. Releases up to 3.3.0 rebuild only with the build script at their own tag.
 
 ## 3.3.0 - 2026-12-05
