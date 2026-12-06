@@ -6,9 +6,11 @@ use crate::address::{
     check_role, check_token, PayeeContext,
 };
 use crate::errors::PoolError;
+use crate::limits::DAY;
 use crate::testutils::fixtures::{
-    missing_account, missing_contract, muxed, plain, trustline, Fixture,
+    contract_error, missing_account, missing_contract, muxed, plain, trustline, Fixture, SETTLE_BY,
 };
+use crate::types::{Ground, SettlementAction};
 
 struct Payees {
     fixture: Fixture,
@@ -154,6 +156,61 @@ fn role_addresses_are_refused() {
     assert_eq!(payees.check(&plain(&fixture.admin)), refused);
     assert_eq!(payees.check(&plain(&fixture.fee_authority)), refused);
     assert_eq!(payees.check(&plain(&payees.manager)), refused);
+}
+
+// The address a Resolver change names is refused from set_resolver on, by
+// award, raise and a settlement Award, not only once the change is in force.
+#[test]
+fn a_resolver_change_in_waiting_is_refused_as_a_payee() {
+    let fixture = Fixture::unpaused();
+    fixture.accept_fees();
+    let (admin, client) = (&fixture.admin, &fixture.client);
+    let owner = fixture.holder(3_000);
+    let pid = fixture.create(&owner, &fixture.terms());
+    fixture.fund(&pid, &owner, 2_000);
+    let incoming = fixture.holder(0);
+    let earlier = fixture.item(&incoming, 100);
+    fixture.award(&owner, &pid, [earlier.clone()]);
+    let refused = PoolError::RefusedPayee;
+
+    client.set_resolver(admin, &incoming);
+    assert_eq!(client.config().resolver, fixture.resolver);
+    assert_eq!(
+        contract_error(client.try_award(
+            &owner,
+            &pid,
+            &fixture.batch([fixture.item(&incoming, 500)])
+        )),
+        refused
+    );
+    assert_eq!(
+        contract_error(client.try_raise(&owner, &pid, &earlier.award, &100)),
+        refused
+    );
+    // Naming the Resolver in force drops the change.
+    client.set_resolver(admin, &fixture.resolver);
+    fixture.award(&owner, &pid, [fixture.item(&incoming, 500)]);
+    client.raise(&owner, &pid, &earlier.award, &100);
+
+    fixture.set_time(SETTLE_BY + 14 * DAY);
+    let actions = fixture.actions([SettlementAction::Award(
+        fixture.settlement_award_id(),
+        plain(&incoming),
+        100,
+    )]);
+    let settlement = fixture.propose_settlement(&pid, &Ground::Overdue, &actions);
+    fixture.advance(7 * DAY);
+    client.set_resolver(admin, &incoming);
+    assert_eq!(
+        contract_error(client.try_execute_settlement(
+            &fixture.resolver,
+            &pid,
+            &settlement,
+            &actions
+        )),
+        refused
+    );
+    fixture.assert_books();
 }
 
 #[test]
