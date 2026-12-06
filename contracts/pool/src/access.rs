@@ -2,6 +2,7 @@
 use soroban_sdk::{Address, BytesN, Env};
 
 use crate::errors::PoolError;
+use crate::governance;
 use crate::limits::MAX_BATCH;
 use crate::stop;
 use crate::storage;
@@ -108,4 +109,13 @@ pub(crate) fn authorize_admin(env: &Env, admin: &Address) -> Result<(), PoolErro
 pub(crate) fn require_admin(env: &Env, admin: &Address) -> Result<(), PoolError> {
     require_initialized(env)?;
     authorize_admin(env, admin)
+}
+
+pub(crate) fn authorize_resolver(env: &Env, resolver: &Address) -> Result<(), PoolError> {
+    authorize(resolver, governance::resolver_in_force(env))
+}
+
+pub(crate) fn require_guardian(env: &Env, guardian: &Address) -> Result<(), PoolError> {
+    require_initialized(env)?;
+    authorize(guardian, governance::guardian_in_force(env))
 }

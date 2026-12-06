@@ -3,12 +3,14 @@ use soroban_sdk::{Address, BytesN};
 
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::{ADMIN_PENDING_WINDOW, FEE_GRANT_MAX, MAX_FEE_BPS};
+use crate::limits::{
+    ADMIN_PENDING_WINDOW, FEE_GRANT_MAX, MAX_FEE_BPS, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY,
+};
 use crate::storage::PoolKey;
 use crate::testutils::fixtures::{
     contract_error, missing_account, Fixture, DEFAULT_FEE_BPS, START, SUCCESSOR_VERSION,
 };
-use crate::types::{AdminProposal, FeeGrant, TokenInfo};
+use crate::types::{AdminProposal, FeeGrant, ResolverPending, TokenInfo};
 
 fn fee_grant(fixture: &Fixture, pid: &BytesN<32>) -> Option<FeeGrant> {
     fixture.env.as_contract(&fixture.pool, || {
@@ -24,7 +26,8 @@ fn fee_grant(fixture: &Fixture, pid: &BytesN<32>) -> Option<FeeGrant> {
 fn admin_change_takes_a_proposal_and_an_acceptance() {
     let fixture = Fixture::deployed();
     let new_admin = fixture.account();
-    let expires_at = START + ADMIN_PENDING_WINDOW;
+    let from = START + MIN_TIMELOCK;
+    let expires_at = from + ADMIN_PENDING_WINDOW;
 
     fixture.client.propose_admin(&fixture.admin, &new_admin);
     fixture.assert_signed_only_by(
@@ -47,7 +50,12 @@ fn admin_change_takes_a_proposal_and_an_acceptance() {
         })
     );
 
-    fixture.set_time(expires_at - 1);
+    fixture.set_time(from - 1);
+    assert_eq!(
+        contract_error(fixture.client.try_accept_admin(&new_admin)),
+        PoolError::TooEarly
+    );
+    fixture.set_time(from);
     fixture.client.accept_admin(&new_admin);
     fixture.assert_signed_only_by(&new_admin, "accept_admin", (new_admin.clone(),));
     assert_eq!(
@@ -92,7 +100,7 @@ fn admin_change_expires() {
     let new_admin = fixture.account();
     fixture.client.propose_admin(&fixture.admin, &new_admin);
 
-    fixture.set_time(START + ADMIN_PENDING_WINDOW);
+    fixture.set_time(START + MIN_TIMELOCK + ADMIN_PENDING_WINDOW);
 
     assert_eq!(
         contract_error(fixture.client.try_accept_admin(&new_admin)),
@@ -114,9 +122,8 @@ fn admin_change_keeps_the_admin_apart_from_the_resolver() {
         PoolError::InvalidArgument
     );
     fixture.client.propose_admin(&fixture.admin, &new_admin);
-    fixture.client.set_resolver(&fixture.admin, &new_admin);
     assert_eq!(
-        contract_error(fixture.client.try_accept_admin(&new_admin)),
+        contract_error(fixture.client.try_set_resolver(&fixture.admin, &new_admin)),
         PoolError::InvalidArgument
     );
 }
@@ -144,6 +151,7 @@ fn a_new_admin_proposal_replaces_the_last() {
 
     fixture.client.propose_admin(&fixture.admin, &second);
 
+    fixture.set_time(START + MIN_TIMELOCK);
     assert_eq!(
         contract_error(fixture.client.try_accept_admin(&first)),
         PoolError::Unauthorized
@@ -309,6 +317,17 @@ fn resolver_is_admin_set_and_differs_from_the_admin() {
             resolver: resolver.clone(),
         })]
     );
+    let effective_at = START + RESOLVER_CHANGE_DELAY;
+    assert_eq!(
+        fixture.client.resolver_pending(),
+        Some(ResolverPending {
+            resolver: resolver.clone(),
+            effective_at,
+        })
+    );
+    fixture.set_time(effective_at - 1);
+    assert_eq!(fixture.client.config().resolver, fixture.resolver);
+    fixture.set_time(effective_at);
     assert_eq!(fixture.client.config().resolver, resolver);
 }
 

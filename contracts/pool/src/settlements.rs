@@ -36,7 +36,7 @@ pub(crate) fn request(env: &Env, pid: BytesN<32>) -> Result<(), PoolError> {
 pub(crate) fn decline(env: &Env, resolver: Address, pid: BytesN<32>) -> Result<(), PoolError> {
     access::require_initialized(env)?;
     let mut pool = access::open_pool(env, &pid)?;
-    access::authorize(&resolver, storage::resolver(env))?;
+    access::authorize_resolver(env, &resolver)?;
     if !pool.settlement_requested {
         return Err(PoolError::WrongState);
     }
@@ -62,7 +62,7 @@ pub(crate) fn propose(
     access::require_entries_open(env)?;
     let mut pool = access::open_pool(env, &pid)?;
     access::require_no_settlement(&pool)?;
-    access::authorize(&resolver, storage::resolver(env))?;
+    access::authorize_resolver(env, &resolver)?;
     if storage::settlement_exists(env, &pid, &settlement) {
         return Err(PoolError::AlreadyExists);
     }
@@ -103,7 +103,7 @@ pub(crate) fn execute(
     access::require_entries_open(env)?;
     let mut pool = access::open_pool(env, &pid)?;
     access::require_batch(actions.len())?;
-    access::authorize(&resolver, storage::resolver(env))?;
+    access::authorize_resolver(env, &resolver)?;
     let mut record = proposed(env, &pid, &settlement)?;
     let now = env.ledger().timestamp();
     if now < record.executable_at {
@@ -157,7 +157,7 @@ pub(crate) fn withdraw(
 ) -> Result<(), PoolError> {
     access::require_initialized(env)?;
     let pool = access::pool(env, &pid)?;
-    access::authorize(&resolver, storage::resolver(env))?;
+    access::authorize_resolver(env, &resolver)?;
     let record = proposed(env, &pid, &settlement)?;
 
     end(env, &pid, pool, &settlement, record);

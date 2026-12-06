@@ -56,7 +56,7 @@ Non-goals:
 - Contract meta per SEP-46: `version` 3.3.0, `description` and `license` from the package, `source_repo` `github:boundlessfi/boundless-pool` and `home_domain` `boundlessfi.xyz`, as SEP-55 reads them; SEP-58's `bldopt` `--locked`, one flag to an entry as SEP-58 requires, and on a `testnet` build a second `bldopt`, `--features=testnet`, and `network` `testnet`; and the `rsver`, `rssdkver` and `cliver` that the toolchain adds.
 - The Wasm is reproducible. `scripts/reproducible-build.sh [commit]` archives the commit with `git archive --format=tar --prefix=boundless-pool/`, builds it at `/source` in a Linux image built from `rust:1.93.0-slim-bookworm` pinned to its linux/amd64 image `sha256:5c5066e3f3bdd22a5cec7ba22ef0ee6e0bf6eaf63b65b63c9bf25f6f69a5e26a` with stellar CLI 30.0.1 (`cargo install --locked`) and `RUSTUP_TOOLCHAIN=1.93.0`, and prints the sha256 of the archive (SEP-58's `source_sha256`) and of the Wasm. The image follows SEP-58: entrypoint `stellar`, workdir `/source`. `bldimg`, which must name a registry image by its single-architecture digest, is recorded once the image is pushed; `source_sha256` and `source_uri` can't sit in the Wasm they describe, so a release publishes them beside it. Every host builds that same linux/amd64 image (an arm64 host emulates it), so `bldimg` names one single-architecture image; `BUILD_PLATFORM=linux/arm64` builds from the arm64 image `sha256:9a94ba32757132618f161731e0b93b8bbd5a34c10f256a1d883ca50ff4f422f2` only to cross-check the Wasm. The image sets `RUSTC_WRAPPER` to `scripts/rustc-wrapper.sh`, which replaces the `-C metadata` cargo passes to rustc with a hash of the package name and version, crate name and type, features and target. Cargo's own value takes in the proc-macros and build scripts built for the host, so without the wrapper an arm64 host orders the Wasm's functions differently. Releases up to 3.3.0 were built without it; rebuild one with the script at its tag. `.github/workflows/release.yml` is the SEP-55 workflow: on a `v*.*.*` tag that matches the package version it runs the script on amd64 and arm64, checks the Wasm's `source_repo` and `version` and that it has no `network` key, so a `testnet` build can't be released, attests the amd64 Wasm as built (no `--meta`, no optimize) and publishes it with the source archive and both hashes. It fails when the amd64 and arm64 hashes differ, and `.github/workflows/reproducible.yml` runs the same comparison on every pull request that changes a build input.
 - Versions only rise at one address. 3.x releases keep the storage layout: keys are only added and no stored type changes, except fields added to stored structs, which sparse maps allow since Protocol 28 (CAP-86). 3.1.0 adds an entrypoint and an event and no key, so a 3.0.0 instance upgrades to it in place. 3.2.0 changes only what `withdraw` allows, with no new entrypoint, event, key or field, so a 3.1.0 instance upgrades to it in place (TEST-PLAN R13). 3.2.1 changes only when `withdraw` is refused, with no new entrypoint, event, key, field or error, so a 3.2.0 instance upgrades to it in place (TEST-PLAN R14). 3.3.0 changes only which fees `create_pool` takes, with no new entrypoint, event, key, field or error, so a 3.2.1 instance upgrades to it in place (TEST-PLAN R15). Anything else needs a guarded migrate entrypoint and a new replay.
-- A `testnet` feature sets `MIN_TIMELOCK` and `PRE_INIT_TIMELOCK` to 0, as the events contract does today. Mainnet builds never enable it, and the unit suite runs on the mainnet build only. A `testnet` build marks itself in its meta: `network` is `testnet`, and a second `bldopt` entry, `--features=testnet`, sits beside `--locked`, so a SEP-58 verifier, which takes one flag from each `bldopt` entry, rebuilds it with the feature and nobody can present it as the mainnet Wasm. The mainnet build's meta has no `network` key, and the marking leaves its Wasm, and so its hash, unchanged.
+- A `testnet` feature sets `MIN_TIMELOCK`, `PRE_INIT_TIMELOCK` and `RESOLVER_CHANGE_DELAY` to 0, as the events contract does today for its timelock. Mainnet builds never enable it, and the unit suite runs on the mainnet build only. A `testnet` build marks itself in its meta: `network` is `testnet`, and a second `bldopt` entry, `--features=testnet`, sits beside `--locked`, so a SEP-58 verifier, which takes one flag from each `bldopt` entry, rebuilds it with the feature and nobody can present it as the mainnet Wasm. The mainnet build's meta has no `network` key, and the marking leaves its Wasm, and so its hash, unchanged.
 - Two features exist for tests and are never in a release build: `testutils` exposes the fixtures and the property test to the upgrade replay, and `upgrade-test` builds the test V2 of TEST-PLAN U6, which adds a stored struct field, a key, and a tighter `settle_grace` bound.
 - OpenZeppelin's audited upgradeable and pausable modules have no release on SDK 30, so the contract follows their pattern (Q16). No inherent function may share a name with a trait function (GHSA-4chv).
 
@@ -94,7 +94,8 @@ Idempotency comes from state: a repeated create returns `AlreadyExists`, and a r
 | `MAX_TIMELOCK` | 30 days |
 | `PRE_INIT_TIMELOCK` | 1 day (0 under `testnet`) |
 | `UPGRADE_APPLY_WINDOW` | 30 days after `executable_at` |
-| `ADMIN_PENDING_WINDOW` | 7 days |
+| `ADMIN_PENDING_WINDOW` | 7 days, from the earliest acceptance, one timelock in force after the proposal |
+| `RESOLVER_CHANGE_DELAY` | 48 hours (0 under `testnet`), from `set_resolver` until the new Resolver is in force |
 | `FEE_GRANT_MAX` | 30 days |
 | `RESOLVER_SETTLE_EXTENSION_MAX` | 365 days past `settle_by_original`, the cap on the Resolver's `extend_settle_by` |
 | `SETTLE_BY_MAX_AHEAD` | 1,095 days (3 years), the furthest ahead of now `create_pool` takes a `settle_by` |
@@ -144,9 +145,10 @@ For a settlement `s`:
 
 | Role | Stored in | Set by | Can do |
 |---|---|---|---|
-| Admin | `Admin` (shared with 1.8.0) | two-step change | configuration, tokens, pause, stop, upgrades. Never moves pool money, edits an award or changes a live pool's fee |
+| Admin | `Admin` (shared with 1.8.0) | two-step change, accepted from one timelock in force after the proposal | configuration, tokens, pause, stop, upgrades, the guardian. Never moves pool money, edits an award or changes a live pool's fee |
 | Fee authority | `FeeAuthority` | admin | `grant_fee`, the only way to a fee below the default |
-| Resolver | `Resolver` | admin | `extend_goal_by`; `extend_settle_by` beyond the owner's cap, up to `RESOLVER_SETTLE_EXTENSION_MAX` past `settle_by_original`; `approve_release` in cosign pools; propose, execute and withdraw settlements; decline an owner's settlement request. Never made a payee, and never pays itself (invariant 14) |
+| Resolver | `Resolver`, or `ResolverPending` from its `effective_at` | admin, in force `RESOLVER_CHANGE_DELAY` later | `extend_goal_by`; `extend_settle_by` beyond the owner's cap, up to `RESOLVER_SETTLE_EXTENSION_MAX` past `settle_by_original`; `approve_release` in cosign pools; propose, execute and withdraw settlements; decline an owner's settlement request. Never made a payee, and never pays itself (invariant 14) |
+| Guardian | `Guardian`, or `GuardianPending` from its `effective_at`; none at init | admin, in force one timelock in force later | `guardian_cancel_upgrade`, `guardian_lift_stop`, `guardian_cancel_admin` and `guardian_cancel_resolver`, and nothing else. Never moves money and configures nothing (invariant 26) |
 | Fee account | `PoolFeeAccount` | admin | receives fees; no powers |
 | Owner | `Pool.owner` | `create_pool` | funds, awards, releases, schedules, reduces, disputes, withdraws and cancels where the rules allow |
 | Manager | `Pool.manager` | owner | `award`, `raise`, `release` and `schedule`, only on awards a manager created, and only up to `manager_allowance` |
@@ -158,10 +160,11 @@ Rules:
 
 1. Every entrypoint requires at most one authorization. Smart-account wallets send a single contract call that one of the wallet's signers approves, so no entrypoint may need two authorizers in one call. Where two parties must agree (a cosigned release), it takes two calls.
 2. Authorization is `require_auth()` on an `Address`, which binds the full arguments. `require_auth_for_args` is never used.
-3. A call made by a role other than the pool owner or a funder takes that role's address as its first argument (`admin`, `resolver`, `fee_authority`, or `by` where the owner or the manager may call). The contract checks it equals the stored role, then calls `require_auth` on it. This follows CAP-71-02's advice for signers that can rotate.
+3. A call made by a role other than the pool owner or a funder takes that role's address as its first argument (`admin`, `resolver`, `guardian`, `fee_authority`, or `by` where the owner or the manager may call). The contract checks it equals the role in force, then calls `require_auth` on it. This follows CAP-71-02's advice for signers that can rotate.
 4. The transaction source is never treated as an authorizer. A C-address can't be a source, so a separate fee payer always submits.
 5. For a C-address authorizer the host runs its `__check_auth` with the pool's call and, in `fund`, the nested token transfer, under one approval.
-6. The Resolver's address must differ from the admin's.
+6. The admin, the Resolver and the guardian are three different addresses. A change to one of them names none of the others' addresses, whether in force or pending, so no address holds two of these roles once every change is in force.
+7. A Resolver or guardian change takes effect at its `effective_at` with no call. From then every check and read of that role uses the new address; the stored entry moves from `ResolverPending` or `GuardianPending` into `Resolver` or `Guardian` the next time that role is changed. "The Resolver" and "the guardian" below mean the one in force.
 
 ## 5. Storage
 
@@ -174,10 +177,14 @@ One enum, `PoolKey`. A variant encodes as `Vec[Symbol(name), args…]`, so its n
 | `Config` | instance | `ConfigV1 { version: u32, initialized_at: u64 }`, where `version` is the storage layout, 1; absent until init |
 | `Admin` | instance | `Address`; shared with 1.8.0, same name and type |
 | `AdminPending` | instance | `AdminProposal { admin: Address, expires_at: u64 }` |
+| `AdminPendingFrom` | instance | `u64`, the earliest time `accept_admin` takes `AdminPending`, written with it from 3.4.0. A rotation proposed earlier has none |
 | `PoolFeeAccount` | instance | `Address` |
 | `DefaultFeeBps` | instance | `u32`, at most 1,000 |
 | `FeeAuthority` | instance | `Address` |
 | `Resolver` | instance | `Address` |
+| `ResolverPending` | instance | `ResolverPending { resolver: Address, effective_at: u64 }`, the Resolver from `effective_at` |
+| `Guardian` | instance | `Address`; absent until a guardian change has taken effect and the role is changed again (section 4, rule 7) |
+| `GuardianPending` | instance | `GuardianPending { guardian: Address, effective_at: u64 }`, the guardian from `effective_at` |
 | `EntriesPaused` | instance | `bool` |
 | `StoppedUntil` | instance | `u64`; the stop holds while `now < StoppedUntil`; absent reads as 0 |
 | `StopIncident` | instance | `StopIncident { started_at: u64, renewed: bool }` |
@@ -198,7 +205,7 @@ One enum, `PoolKey`. A variant encodes as `Vec[Symbol(name), args…]`, so its n
 
 There is one more key pool v1 touches but does not own: 1.8.0's instance key `Version`, which `init_from_events_v1` checks for presence with `has()` and never decodes or writes. It is declared in a separate `LegacyKey` enum that the disjointness test allows by name.
 
-Pool v1 never removes `Pool`, `Award`, `Contribution`, `Scheduled`, `Settlement` or `SettlementAwardIds` entries. `AdminPending`, `TimelockPending`, `UpgradeProposal` and `FeeGrant` are removed when used or replaced.
+Pool v1 never removes `Pool`, `Award`, `Contribution`, `Scheduled`, `Settlement` or `SettlementAwardIds` entries, nor `Guardian` once written. `AdminPending`, `AdminPendingFrom`, `TimelockPending`, `UpgradeProposal` and `FeeGrant` are removed when used, cancelled or replaced. `ResolverPending` and `GuardianPending` are removed when cancelled, and replaced by the next change to their role, which first moves one that has taken effect into `Resolver` or `Guardian`; `set_resolver` naming the Resolver in force removes `ResolverPending`.
 
 ### 5.2 Stored types
 
@@ -345,9 +352,16 @@ pub struct ConfigView {
 pub struct StopState { pub until: u64, pub started_at: u64, pub renewed: bool }
 ```
 
+Stored and read types for a role change in waiting:
+
+```rust
+pub struct ResolverPending { pub resolver: Address, pub effective_at: u64 }
+pub struct GuardianPending { pub guardian: Address, pub effective_at: u64 }
+```
+
 Event type: `pub enum CancelReason { Owner, GoalMissed, LongStop, Settlement }`.
 
-No stored or returned struct has a field that is an `Option` of another contract type: SDK 30's test utilities can't convert one. That is why the pending admin and a pending timelock change have reads of their own (section 8.8).
+No stored or returned struct has a field that is an `Option` of another contract type: SDK 30's test utilities can't convert one. That is why the pending admin, a pending timelock change, a pending Resolver change and the guardian have reads of their own (section 8.8), and why `ConfigView` keeps its fields.
 
 ### 5.3 Disjointness from 1.8.0
 
@@ -378,7 +392,7 @@ Destinations are `MuxedAddress`: G, M, C and W (W is a muxed contract address, n
 | `from` (fund); refunds go back here | Address | G, C | not the contract |
 | `recipient` (award, settlement award) | MuxedAddress | G, M, C, W | the refused list below, against `recipient.address()` |
 | `manager` | Option of Address | G, C | exists; not the owner; not the contract |
-| admin, Resolver, fee authority | Address | G, C | exists when set; the Resolver differs from the admin |
+| admin, Resolver, guardian, fee authority | Address | G, C | exists when set; the admin, the Resolver and the guardian differ, pending changes included (section 4, rule 6) |
 | fee account | Address | G, C | exists; not the contract or a SAC; not the issuer of a token registered at init or by `add_token` |
 | `token` | Address | C | a Stellar Asset Contract (`executable()` is `StellarAsset`) whose `name()` gives the issuer passed with it, at registration |
 
@@ -390,7 +404,7 @@ Refused payees. At `award`, `raise` and a settlement `Award` action, a payout ta
 2. is any Stellar Asset Contract;
 3. is the pool token's issuer. The SAC burns the money and `try_transfer` still returns Ok, so nothing would be held;
 4. does not exist (`!b.exists()`), such as a never-created G or a C from another network;
-5. is one of the pool's role addresses: the fee account, the Resolver, the admin, the fee authority, or the pool's manager;
+5. is one of the pool's role addresses: the fee account, the Resolver in force, the admin, the fee authority, or the pool's manager;
 6. is the pool owner, unless the pool is cosign. Elsewhere, paying yourself is a withdraw that dodges the lock or the backer rule;
 7. is a G under a muxed id (an M) and has no authorized trustline for the pool token (`try_authorized(b)` is not `Ok(Ok(true))`). Nobody can reach a shared account's owner to fix a held payment there.
 
@@ -742,11 +756,11 @@ All of these need init, except as section 8.7 says, and all run during a pause a
 
 **`init_from_events_v1(cfg: PoolConfig)`**. See section 12.3.
 
-A role argument that isn't the stored role fails `Unauthorized`; any other breach below fails `InvalidArgument` unless named.
+A role argument that isn't the role in force fails `Unauthorized`; any other breach below fails `InvalidArgument` unless named.
 
-**`propose_admin(admin, new_admin)`** [admin]. `new_admin` exists and differs from the Resolver. Writes `AdminPending` with `expires_at = now + ADMIN_PENDING_WINDOW`, replacing any earlier one. Event `admin_proposed`.
+**`propose_admin(admin, new_admin)`** [admin]. `new_admin` exists and is neither the Resolver nor the guardian, in force or pending (section 4, rule 6). Writes `AdminPendingFrom = now + timelock in force` and `AdminPending` with `expires_at = AdminPendingFrom + ADMIN_PENDING_WINDOW`, replacing any earlier ones. Event `admin_proposed`, whose `expires_at` less `ADMIN_PENDING_WINDOW` is when the new admin can accept.
 
-**`accept_admin(new_admin)`** [`new_admin`]. `AdminPending` names it (`Unauthorized`), `now < expires_at` (`TooLate`), and it still differs from the Resolver. Writes `Admin`, removes `AdminPending`. Event `admin_changed`.
+**`accept_admin(new_admin)`** [`new_admin`]. `AdminPending` names it (`Unauthorized`), `now >= AdminPendingFrom` (`TooEarly`), `now < expires_at` (`TooLate`), and it is still neither the Resolver nor the guardian, in force or pending. A rotation proposed before 3.4.0 has no `AdminPendingFrom` and is accepted as it was proposed, until its `expires_at`. Writes `Admin`, removes `AdminPending` and `AdminPendingFrom`. Event `admin_changed`.
 
 **`set_default_fee(admin, fee_bps)`** [admin]. `fee_bps <= MAX_FEE_BPS`. Affects pools created later only. Event `default_fee_set`.
 
@@ -756,7 +770,11 @@ A role argument that isn't the stored role fails `Unauthorized`; any other breac
 
 **`grant_fee(fee_authority, owner, pool_id, fee_bps, expires_at)`** [fee authority]. `fee_bps < DefaultFeeBps`; `now < expires_at <= now + FEE_GRANT_MAX`; `Pool(pid)` absent (`AlreadyExists`). Writes `FeeGrant(pid)`, replacing any earlier one. `create_pool` by that owner with that id and that `fee_bps` consumes it. Event `fee_granted`.
 
-**`set_resolver(admin, resolver)`** [admin]. Exists; differs from the admin. Event `resolver_set`.
+**`set_resolver(admin, resolver)`** [admin]. Exists; is neither the admin nor the guardian, in force or pending (section 4, rule 6). First moves a pending change that has taken effect into `Resolver`. Then, when `resolver` is the Resolver in force, removes `ResolverPending`, so a change in waiting is dropped; otherwise writes `ResolverPending { resolver, effective_at: now + RESOLVER_CHANGE_DELAY }`, replacing any earlier one. Until `effective_at` the Resolver in force keeps every power it has. Event `resolver_set`.
+
+**`propose_guardian(admin, guardian)`** [admin]. `guardian` exists, is neither the admin nor the Resolver, in force or pending (section 4, rule 6), and is not the guardian in force. First moves a pending change that has taken effect into `Guardian`. Writes `GuardianPending { guardian, effective_at: now + timelock in force }`, replacing any earlier one. A guardian is replaced this way, never removed. Event `guardian_proposed`.
+
+**`cancel_guardian(admin)`** [admin]. A guardian change is pending and not yet in force (`WrongState`). Removes `GuardianPending`; the guardian in force, if any, stays. Event `guardian_proposal_cancelled`.
 
 **`add_token(admin, token, issuer: Option<Address>)`** [admin]. `token` is a SAC and not registered (`AlreadyExists`); `issuer` is None exactly when `token` is the native asset's SAC, whose address the contract derives from the network; the issuer is not the fee account; the SAC's `name()` gives the same issuer: `native` when `issuer` is None, else `CODE:ISSUER` with `ISSUER` the strkey of `issuer`. The name is read only once `token` is known to be a SAC, so no other contract's code runs. Event `token_added`.
 
@@ -767,10 +785,10 @@ A role argument that isn't the stored role fails `Unauthorized`; any other breac
 **`stop(admin, until)`** [admin]. Any breach fails `LimitExceeded`.
 
 - Not stopped (`now >= StoppedUntil`): a new incident. `now < until <= now + STOP_MAX`, and once any incident has existed, `now >= StoppedUntil + timelock in force` (Q7). Writes `StopIncident { started_at: now, renewed: false }`.
-- Stopped: a renewal (Q6). The incident is not yet renewed; an upgrade proposal is pending and has not carried a renewal (`stop_renewed` is false); `StoppedUntil < until <= proposal.executable_at + STOP_RENEWAL_SLACK`. Sets `renewed` on the incident and `stop_renewed` on the proposal. So a cancelled and re-proposed upgrade gives the incident no second renewal, and a proposal that carried one renewal can't carry another in a later incident.
+- Stopped: a renewal (Q6). A guardian is in force; the incident is not yet renewed; an upgrade proposal is pending and has not carried a renewal (`stop_renewed` is false); `StoppedUntil < until <= proposal.executable_at + STOP_RENEWAL_SLACK`. Sets `renewed` on the incident and `stop_renewed` on the proposal. So a cancelled and re-proposed upgrade gives the incident no second renewal, and a proposal that carried one renewal can't carry another in a later incident.
 - Writes `StoppedUntil = until`. Event `stopped`.
 
-**`lift_stop(admin)`** [admin]. A stop holds (`WrongState`). Sets `StoppedUntil = now`, ending the incident. Event `stop_lifted`. `apply_upgrade` also ends it.
+**`lift_stop(admin)`** [admin]. A stop holds (`WrongState`). Sets `StoppedUntil = now`, ending the incident. Event `stop_lifted`. `guardian_lift_stop` and `apply_upgrade` also end it.
 
 **`set_timelock(admin, secs)`** [admin]. `MIN_TIMELOCK <= secs <= MAX_TIMELOCK`. The timelock in force at a time is the pending value from its `effective_at`, else `TimelockSecs`. Raising (to at least the one in force) writes `TimelockSecs = secs` at once and drops any pending lowering. Lowering writes `TimelockSecs` = the one in force and `TimelockPending { secs, effective_at: now + the one in force }`, replacing any earlier lowering. Event `timelock_set`, with `effective_at = now` for a raise.
 
@@ -780,15 +798,15 @@ These three work before init, on the stored `Admin` and `PRE_INIT_TIMELOCK`, and
 
 **`propose_upgrade(admin, wasm_hash, version)`** [admin]. Not renounced and no proposal pending (`UpgradeNotAllowed`; cancel first, a pending proposal is never overwritten); `wasm_hash` is not 1.8.0's once `Funded` is set (`UpgradeNotAllowed`, section 12.5); `version` is not empty (`InvalidArgument`). Writes `UpgradeProposal` with `executable_at = now + timelock in force`, `expires_at = executable_at + UPGRADE_APPLY_WINDOW` and `stop_renewed` false. Event `upgrade_proposed`.
 
-**`cancel_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`). Removes it. Event `upgrade_cancelled`.
+**`cancel_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`). Removes it. Event `upgrade_cancelled`. The guardian can do the same with `guardian_cancel_upgrade` (section 8.10).
 
-**`apply_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`); its `wasm_hash` is not 1.8.0's once `Funded` is set (`UpgradeNotAllowed`), so a rollback proposed before the first `fund` can't be applied after it; `executable_at <= now < expires_at` (`TooEarly`, `TooLate`). Removes the proposal, ends any stop, emits `upgrade_completed`, then calls `env.deployer().update_current_contract(ContractExecutable::Wasm(wasm_hash))`, which takes effect when the invocation ends. Only a Wasm hash is accepted, never an externally managed executable.
+**`apply_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`); its `wasm_hash` is not 1.8.0's once `Funded` is set (`UpgradeNotAllowed`), so a rollback proposed before the first `fund` can't be applied after it; no guardian change is pending and not yet in force (`UpgradeNotAllowed`), so an upgrade never lands while the address that may cancel it is changing; `executable_at <= now < expires_at` (`TooEarly`, `TooLate`). Removes the proposal, ends any stop, emits `upgrade_completed`, then calls `env.deployer().update_current_contract(ContractExecutable::Wasm(wasm_hash))`, which takes effect when the invocation ends. Only a Wasm hash is accepted, never an externally managed executable.
 
 **`renounce_upgrades(admin)`** [admin]. Entries are paused (`WrongState`); not renounced already and no proposal pending (`UpgradeNotAllowed`). Writes `UpgradesRenounced`; from then on `propose_upgrade` and `unpause` fail. Exits stay open. The platform verifies off chain that liabilities are zero before calling it (question Q12).
 
 ### 8.8 Reads
 
-`version() -> String` (works before init); `config() -> ConfigView`; `admin_pending() -> Option<AdminProposal>`; `pool_key(owner, pool_id) -> BytesN<32>`; `get_pool(pid)`; `get_award(pid, award)`; `get_contribution(pid, from, contribution)`; `get_release(pid, award, release)`; `get_settlement(pid, settlement)`; `fee_owed(token)`, 0 when nothing is owed; `token_info(token) -> Option<TokenInfo>`; `stop_state() -> Option<StopState>` (None until the first stop); `upgrade_proposal() -> Option<UpgradeProposal>` (works before init); `timelock() -> u64`, the timelock in force; `timelock_pending() -> Option<TimelockChange>`, a lowering not yet in force. Reads return `Option` where an entry may be absent and extend no TTL; every read but the two marked fails `NotInitialized` before init.
+`version() -> String` (works before init); `config() -> ConfigView`, whose `resolver` is the Resolver in force; `admin_pending() -> Option<AdminProposal>`, which the new admin can accept from `expires_at - ADMIN_PENDING_WINDOW`; `resolver_pending() -> Option<ResolverPending>`, a Resolver change not yet in force; `guardian() -> Option<Address>`, the guardian in force, None until the first change takes effect; `guardian_pending() -> Option<GuardianPending>`, a guardian change not yet in force; `pool_key(owner, pool_id) -> BytesN<32>`; `get_pool(pid)`; `get_award(pid, award)`; `get_contribution(pid, from, contribution)`; `get_release(pid, award, release)`; `get_settlement(pid, settlement)`; `fee_owed(token)`, 0 when nothing is owed; `token_info(token) -> Option<TokenInfo>`; `stop_state() -> Option<StopState>` (None until the first stop); `upgrade_proposal() -> Option<UpgradeProposal>` (works before init); `timelock() -> u64`, the timelock in force; `timelock_pending() -> Option<TimelockChange>`, a lowering not yet in force. Reads return `Option` where an entry may be absent and extend no TTL; every read but the two marked fails `NotInitialized` before init.
 
 ### 8.9 Pause and stop
 
@@ -801,11 +819,23 @@ The pause blocks only new money in and new allocations. The stop blocks everythi
 | `release`, `approve_release`, `approve_request`, `execute`, `request_payment`, `reduce`, `expire`, `claim` | open | blocked |
 | `withdraw`, `withdraw_contribution`, `cancel`, `refund`, `claim_residual`, `sweep_fees`, `extend_goal_by`, `extend_settle_by` by the Resolver | open | blocked |
 | `dispute`, `cancel_scheduled`, `set_manager`, `extend_settle_by` by the owner, `request_settlement`, `decline_settlement_request`, `withdraw_settlement`, `expire_settlement` | open | open |
-| configuration and upgrade entrypoints, reads | open | open |
+| configuration, upgrade and guardian entrypoints, reads | open | open |
 
 A settlement is Boundless acting on a pool, not a user leaving it, so the pause and the stop both block its proposal and execution; the owner's ask, the Resolver's decline of it and the Resolver's withdrawal change no balance and stay open.
 
 For unlocked pools the upgrade timelock is an exit window. For locked and goal pools it is only a notice window, because their funders can't leave during it; the published policy says so.
+
+### 8.10 The guardian
+
+The guardian has these four calls and no other power. Each needs init, takes the guardian in force as its first argument (`Unauthorized` otherwise), runs during a pause and a stop, and moves no money.
+
+**`guardian_cancel_upgrade(guardian)`** [guardian]. A proposal is pending (`UpgradeNotAllowed`). Removes it, as `cancel_upgrade` does. Event `guardian_upgrade_cancelled`.
+
+**`guardian_lift_stop(guardian)`** [guardian]. A stop holds (`WrongState`). Sets `StoppedUntil = now`, ending the incident, as `lift_stop` does; the next incident waits one timelock in force from then (Q7). Event `guardian_stop_lifted`.
+
+**`guardian_cancel_admin(guardian)`** [guardian]. `AdminPending` exists (`WrongState`). Removes `AdminPending` and `AdminPendingFrom`. Event `guardian_admin_cancelled`, naming the admin that was pending.
+
+**`guardian_cancel_resolver(guardian)`** [guardian]. A Resolver change is pending and not yet in force (`WrongState`). Removes `ResolverPending`; the Resolver in force stays. Event `guardian_resolver_cancelled`, naming the Resolver that was pending.
 
 ## 9. The payout procedure
 
@@ -872,12 +902,12 @@ The events don't repeat what the caller chose and the reads return: an award's d
 | `settlement_withdrawn` | `pid: BytesN<32>` | map | `settlement: BytesN<32>` | `withdraw_settlement` |
 | `settlement_expired` | `pid: BytesN<32>` | map | `settlement: BytesN<32>` | `expire_settlement` |
 | `initialized` | none | map | `version: String`, `admin: Address`, `fee_account: Address`, `default_fee_bps: u32`, `fee_authority: Address`, `resolver: Address`, `timelock_secs: u64` | `init_from_events_v1`, the constructor |
-| `admin_proposed` | none | map | `admin: Address`, `expires_at: u64` | `propose_admin` |
+| `admin_proposed` | none | map | `admin: Address`, `expires_at: u64` | `propose_admin`; the new admin can accept from `expires_at` less `ADMIN_PENDING_WINDOW` |
 | `admin_changed` | none | map | `admin: Address` | `accept_admin` |
 | `default_fee_set` | none | map | `fee_bps: u32` | `set_default_fee` |
 | `fee_account_set` | none | map | `account: Address` | `set_fee_account` |
 | `fee_authority_set` | none | map | `authority: Address` | `set_fee_authority` |
-| `resolver_set` | none | map | `resolver: Address` | `set_resolver` |
+| `resolver_set` | none | map | `resolver: Address` | `set_resolver`; that Resolver is in force from this ledger's time plus `RESOLVER_CHANGE_DELAY`, at once when it is the one in force, unless a later `resolver_set` or `guardian_resolver_cancelled` comes first |
 | `fee_granted` | `pid: BytesN<32>` | map | `fee_bps: u32`, `expires_at: u64` | `grant_fee` |
 | `token_added` | none | map | `token: Address`, `issuer: Option<Address>` | `add_token`, init; `Void` is the native asset |
 | `token_removed` | none | map | `token: Address` | `remove_token` |
@@ -890,6 +920,12 @@ The events don't repeat what the caller chose and the reads return: an award's d
 | `upgrade_cancelled` | none | map | `wasm_hash: BytesN<32>` | `cancel_upgrade` |
 | `upgrade_completed` | none | map | `wasm_hash: BytesN<32>`, `version: String` | `apply_upgrade` |
 | `upgrades_renounced` | none | map | none | `renounce_upgrades` |
+| `guardian_proposed` | none | map | `guardian: Address`, `effective_at: u64` | `propose_guardian` |
+| `guardian_proposal_cancelled` | none | map | `guardian: Address` | `cancel_guardian`; the guardian that was pending |
+| `guardian_upgrade_cancelled` | none | map | `wasm_hash: BytesN<32>` | `guardian_cancel_upgrade` |
+| `guardian_stop_lifted` | none | map | none | `guardian_lift_stop` |
+| `guardian_admin_cancelled` | none | map | `admin: Address` | `guardian_cancel_admin`; the admin that was pending |
+| `guardian_resolver_cancelled` | none | map | `resolver: Address` | `guardian_cancel_resolver`; the Resolver that was pending |
 | `fees_swept` | `token: Address` | map | `amount: i128` | `sweep_fees` |
 | `fee_deferred` | `token: Address` | map | `amount: i128` | `fund` and the payout procedure, when the fee account can't take a fee and it is added to `FeeOwed` |
 
@@ -920,18 +956,19 @@ For a pool, its liability is what the contract owes on its behalf: while Open, `
 11. No award is created or raised for a payee on the refused list (section 6) at that moment.
 12. Held payments never expire: no cancel, long stop or settlement reduces `held`; only `claim` pays it, to the recorded recipient.
 13. A pool's `fee_bps` and `fee_mode` never change after create, `fee_bps <= 1,000`, and every fee is the floor of the amount times `fee_bps` over 10,000.
-14. The admin never moves pool money, edits an award or changes a live pool's fee. The Resolver moves pool money only by `approve_release` to the recorded recipient, or by a settlement executed from its pool's `settlement_notice` (7 days or more) after it was proposed and before `SETTLEMENT_EXECUTE_WINDOW` after that. Its `decline_settlement_request` moves no money and changes nothing but the pool's `settlement_requested`. It is never made a payee: `award`, `raise` and a settlement `Award` refuse the Resolver of that moment (invariant 11). It can never approve or settle a payment to itself: `approve_release` and a settlement `PayRequest` refuse an award whose recipient is the Resolver of that moment. An award made before its recipient became the Resolver keeps paying that recipient by every other path (section 15, item 29).
+14. The admin never moves pool money, edits an award or changes a live pool's fee. The Resolver moves pool money only by `approve_release` to the recorded recipient, or by a settlement executed from its pool's `settlement_notice` (7 days or more) after it was proposed and before `SETTLEMENT_EXECUTE_WINDOW` after that. Its `decline_settlement_request` moves no money and changes nothing but the pool's `settlement_requested`. It is never made a payee: `award`, `raise` and a settlement `Award` refuse the Resolver in force at that moment (invariant 11). It can never approve or settle a payment to itself: `approve_release` and a settlement `PayRequest` refuse an award whose recipient is the Resolver in force at that moment. An award made before its recipient became the Resolver keeps paying that recipient by every other path (section 15, item 29).
 15. Refunds of a Cancelled pool pay each backer `floor(amount * refundable / backer_funded)` once, where `refundable = min(unallocated, backer_funded)` at cancel, so no backer gets back more than it put in, and they sum to at most `refundable`. Backers are covered before any owner residual.
 16. From `long_stop`, anyone with no role signature can bring a pool to Cancelled and refund its backers: every award can expire, every Disputed or `AwaitingApproval` entry can be voided, every other Pending entry is executable (a request at most `MAX_REVIEW` after the long stop, since none is made from it), and `cancel` needs no auth.
-17. The pause never blocks an exit. A stop never runs past `STOP_MAX` from its start unless it is renewed once, while an upgrade is pending, to at most that proposal's `executable_at + STOP_RENEWAL_SLACK`; each proposal carries at most one renewal. A new incident starts at least one timelock in force after the last one ended.
+17. The pause never blocks an exit. A stop never runs past `STOP_MAX` from its start unless it is renewed once, while an upgrade is pending and a guardian is in force, to at most that proposal's `executable_at + STOP_RENEWAL_SLACK`; each proposal carries at most one renewal. A new incident starts at least one timelock in force after the last one ended. A guardian change takes effect, and a new admin is accepted, no sooner than one timelock in force after its proposal, and a Resolver change takes effect `RESOLVER_CHANGE_DELAY` after it is made.
 18. Every entrypoint requires at most one authorization.
 19. Every payout of an award emits exactly one payout event with `to` and `to_muxed_id`.
 20. Pool v1 writes no 1.8.0 or 2.1.0 key except `Admin`, reads none except `Admin` and the presence of `Version`, and emits none of 1.8.0's topics.
 21. Pool v1 calls no contract other than registered tokens, and the Stellar Asset Contract being registered, for its `name()`.
-22. An upgrade installs only a Wasm hash, only through the admin, only from `executable_at` to `expires_at`; propose and apply work before init; nothing can be proposed after renounce; and 1.8.0's Wasm is neither proposed nor applied once `Funded` is set.
+22. An upgrade installs only a Wasm hash, only through the admin, only from `executable_at` to `expires_at`, and never while a guardian change is pending; propose and apply work before init; nothing can be proposed after renounce; and 1.8.0's Wasm is neither proposed nor applied once `Funded` is set.
 23. No payout, fee, refund or owner residual tries a transfer to a receiver whose base address the token says can't hold it (`authorized` is not `Ok(true)`): the payout's net amount is held, the fee owed, the refund left open and the residual held instead. Only a refusal `authorized` can't report, a limit on the receiving balance, reaches a failed transfer.
 24. A `withdraw` never leaves `unallocated` below `backer_funded`: it takes only money the owner funded and nobody was awarded, so a cancel right after it refunds every open backer contribution in full.
 25. No `withdraw` lands while a settlement is pending, so the money a settlement was proposed against leaves the pool during its notice only as award payouts.
+26. The guardian moves no money and changes no configuration: each of its calls only removes the pending upgrade, ends a stop, removes a pending admin rotation or removes a pending Resolver change. The admin, the Resolver and the guardian in force are three different addresses.
 
 ## 12. The in-place upgrade
 
@@ -947,7 +984,7 @@ Until `Config` exists, every entrypoint returns `NotInitialized` except `init_fr
 
 - Authorizer: `cfg.admin`, which must equal the stored `Admin` (`Unauthorized`).
 - Preconditions, in this order: `Config` is absent (`AlreadyInitialized`); 1.8.0's `Version` key is present (`NotUpgradedFromEvents`); `cfg.admin` is the stored `Admin` (`Unauthorized`); no upgrade proposal is pending (`UpgradeNotAllowed`). Then the shared init checks, each `InvalidArgument` unless named: the admin, Resolver and fee authority exist; the fee account passes section 6; `default_fee_bps <= MAX_FEE_BPS`; `MIN_TIMELOCK <= timelock_secs <= MAX_TIMELOCK`; the Resolver differs from the admin; every token passes `add_token`'s rules, a repeated one failing `AlreadyExists`.
-- Effects: writes `Config`, `PoolFeeAccount`, `DefaultFeeBps`, `FeeAuthority`, `Resolver`, `TimelockSecs`, each `Token`, and `EntriesPaused = true`. Writes no 1.8.0 key, and doesn't touch `Admin`. Extends the instance and code to the maximum TTL.
+- Effects: writes `Config`, `PoolFeeAccount`, `DefaultFeeBps`, `FeeAuthority`, `Resolver`, `TimelockSecs`, each `Token`, and `EntriesPaused = true`. The Resolver is in force at once, and the instance starts with no guardian. Writes no 1.8.0 key, and doesn't touch `Admin`. Extends the instance and code to the maximum TTL.
 - Events: `initialized`, then one `token_added` per token.
 
 The constructor, `__constructor(cfg: PoolConfig)`, is for fresh deploys only. It writes `Admin = cfg.admin` and runs the same shared checks and effects, without the three guards that only an upgraded instance needs. Production has one init path: the pilot instance is a fresh deploy of the same 1.8.0 Wasm, upgraded and initialized by `init_from_events_v1` like the canonical address.
@@ -985,16 +1022,16 @@ A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the 
 | 1 | `NotInitialized` | `Config` absent |
 | 2 | `AlreadyInitialized` | init ran already |
 | 3 | `NotUpgradedFromEvents` | 1.8.0's `Version` absent at init |
-| 4 | `Unauthorized` | the role argument is not the stored role, or the path needs an authorizer the call lacks, such as a muxed recipient's request |
+| 4 | `Unauthorized` | the role argument is not the role in force, or the path needs an authorizer the call lacks, such as a muxed recipient's request |
 | 5 | `InvalidAmount` | an amount at most 0, or arithmetic overflow |
-| 6 | `InvalidArgument` | a bad date, flag, combination or hash, or an award id reserved for settlements |
+| 6 | `InvalidArgument` | a bad date, flag, combination or hash, an award id reserved for settlements, or a role address another of the admin, the Resolver and the guardian holds or is changing to |
 | 7 | `BatchSize` | 0 items or more than 20 |
 | 8 | `AlreadyExists` | the id is taken |
 | 9 | `NotFound` | no such pool, award, contribution, entry or settlement |
 | 10 | `EntriesPaused` | blocked by the pause |
 | 11 | `Stopped` | blocked by the stop |
-| 12 | `WrongState` | the pool, award, entry or settlement is not in the state the call needs, such as a decline with no settlement requested |
-| 13 | `TooEarly` | a time not yet reached |
+| 12 | `WrongState` | the pool, award, entry or settlement is not in the state the call needs, such as a decline with no settlement requested, or there is no stop to lift or role change to cancel |
+| 13 | `TooEarly` | a time not yet reached, such as an admin acceptance before `AdminPendingFrom` |
 | 14 | `TooLate` | a time already passed |
 | 15 | `InsufficientFunds` | over `unallocated`, `withdrawable` or `releasable` |
 | 16 | `AllowanceExceeded` | over the manager allowance |
@@ -1006,8 +1043,8 @@ A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the 
 | 22 | `TransferFailed` | a transfer the call needs failed: `fund` could not collect, or `withdraw`, `withdraw_contribution`, `claim`, `claim_residual` or `sweep_fees` could not pay |
 | 23 | `SettlementNotAllowed` | the ground does not hold, an action is not allowed for it or follows a `Cancel`, or an `Award` action's id is not reserved or is taken |
 | 24 | `SettlementPending` | the call is barred while a settlement is pending, as `withdraw` and `decline_settlement_request` are, or one is already pending |
-| 25 | `UpgradeNotAllowed` | no proposal, one already pending, renounced, unpause after renounce, or 1.8.0's Wasm once a pool was funded |
-| 26 | `LimitExceeded` | an extension or stop cap |
+| 25 | `UpgradeNotAllowed` | no proposal, one already pending, renounced, unpause after renounce, 1.8.0's Wasm once a pool was funded, or an apply while a guardian change is pending |
+| 26 | `LimitExceeded` | an extension or stop cap, including a stop renewal with no guardian in force |
 
 ## 14. Questions and decisions
 
@@ -1018,7 +1055,7 @@ The sections above cite these by id. Decided ones are applied where noted; open 
 - Q3, **decided: funders.** At the long stop, money awarded but not released goes back to funders, as specified: anyone may expire any award from the long stop, and cancel returns it. Recipients have had a year to claim or request payment. Held payments are unaffected (invariant 12).
 - Q4, **decided: yes, due amounts only.** Applied in sections 3, 5.2 and 8.3. The owner sets the due schedule when it awards, so a quiet owner can't block it later. Each award item carries `due: Vec<DueItem { amount, due_at }>`, whose amounts sum to the award amount (an empty list means the whole amount is due at once). `request_payment` may ask only for `due_now(a) - a.released - a.scheduled`, where `due_now(a)` sums the items with `due_at <= now`. `raise` and `reduce` adjust the schedule's last item. One open request per award still holds, and the owner can still dispute.
 - Q5, **decided: copied into each pool.** Applied in sections 3, 5.2, 8.2 and 8.5, with the bounds in section 3. At create, the pool stores its own windows (settle grace, settlement notice, goal-extension cap, owner settle-extension cap, long stop, review period), each checked against contract-wide bounds the admin can't widen for a live pool. A later version can never change a live pool's rules. The constants table in section 3 becomes the defaults and bounds.
-- Q6, **decided: the stop always covers one queued patch.** Applied in sections 5.1, 8.6 and 11. A stop lasts at most `STOP_MAX`. While an upgrade proposal is pending it may be renewed once per proposal, and never past that proposal's `executable_at` plus `STOP_RENEWAL_SLACK`. A re-proposal gives no new renewal, and applying the upgrade clears the stop. This replaces the fixed 10-day `STOP_INCIDENT_MAX`, so with a 14-day timelock the longest stop is about 15 days, and it can only last that long while a fix is queued.
+- Q6, **decided: the stop always covers one queued patch.** Applied in sections 5.1, 8.6 and 11. A stop lasts at most `STOP_MAX`. While an upgrade proposal is pending it may be renewed once per proposal, and never past that proposal's `executable_at` plus `STOP_RENEWAL_SLACK`. A re-proposal gives no new renewal, and applying the upgrade clears the stop. This replaces the fixed 10-day `STOP_INCIDENT_MAX`, so with a 14-day timelock the longest stop is about 15 days, and it can only last that long while a fix is queued. From 3.4.0 a renewal also needs a guardian in force (section 15, item 50).
 - Q7, **decided: yes, one timelock.** Applied in sections 8.6 and 11. Once a stop has ended, by lapsing, by `lift_stop` or by `apply_upgrade`, a new incident can't start until the timelock in force has passed, so exits stay open for a full timelock between any two incidents. A renewal is unaffected, and `pause_entries` stays available meanwhile since it never blocks an exit.
 - Q8, open. Does `Address::exists()` on an archived C instance force a paid restore, and who pays? Can the replay capture read archived entries? The replay can't answer either: its capture sets every TTL to the largest `u32`, so nothing in it is ever archived.
 - Q9, open. Do wallet providers and the role signers emit `ADDRESS_V2` credentials for role addresses?
@@ -1080,6 +1117,15 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 42. Refunds, the owner residual and fees ask the token's `authorized` about their receiver before the transfer, as payouts do (item 32, Q18). Before, a refused one was tried, and the token debited the pool before the host rolled it back, so the pool's balance entry sat in the footprint as written; with nothing else in the transaction writing it, a transaction built from simulation failed on chain. One helper makes every transfer that must not fail its call, so a new path can't leave the question out. Asking costs one call to the token per transfer and emits nothing, and XLM, which has no authorization flags, always says yes. The calls that fail with their transfer still don't ask (item 32).
 43. Award ids whose first byte is `0xFF` are reserved for settlements. A settlement's actions, with their award ids, are published with their hash at proposal, and execution skips an `Award` whose id exists, so the owner's payouts during the notice can't fail it (section 8.5). Before, an owner could also create an award under an id the settlement named, and that `Award` was skipped, so the payee the Resolver chose got nothing from it. Now `award` refuses those ids (`InvalidArgument`), and a settlement proposed from 3.4.0 must award under them and is refused one that is taken (`SettlementNotAllowed`), which leaves the skip to a repeated id within one settlement. The proposal records that it follows the rule in a new key, `SettlementAwardIds`, so `Settlement` keeps its shape and a settlement proposed before 3.4.0 executes with its ordinary ids as proposed. One byte leaves each side at least 248 bits of id; the platform sets it on a settlement's award ids and regenerates an ordinary id that starts with it.
 44. The first `fund` sets an instance flag, `Funded`, and from then the upgrade calls refuse 1.8.0's Wasm hash. Before, the rule that there is no rollback after the first fund rested on the admin (section 12.5), and the replay showed that pool v1 applied the rollback and left the money where 1.8.0 can't see it. The flag is one new key, written once, rather than a count of pools, since the contract keeps no counters (section 1); later funds read it and write nothing. The hash is a compiled constant, checked against the replay's 1.8.0 fixture, not configuration an admin could change. Only 1.8.0's hash is refused, the one Wasm this address ran before pool v1.
+
+45. A guardian, a third role beside the admin and the Resolver, has four calls: cancel the pending upgrade, lift a stop, cancel a pending admin rotation and cancel a pending Resolver change. Each only undoes or ends something the admin started, so the guardian moves no money and changes no configuration, and a wrong call by it only delays: the admin proposes again, or stops again after the gap (Q7). With it, every change that waits (an upgrade, an admin rotation, a Resolver change) and every stop can be undone by an address other than the admin. The guardian is not on the refused-payee list (section 6): it has no power over a pool, so paying it gives it nothing a payee doesn't have.
+46. A guardian change waits one timelock in force, as an upgrade does, and `apply_upgrade` is refused while one is pending. Otherwise the guardian could change and an upgrade land within one timelock, and no single guardian would have watched that upgrade's whole notice. Only the admin cancels a pending guardian change; a guardian that could cancel its own replacement could keep the role whatever the admin decides. A guardian is replaced, never removed, so once one is in force there always is one. Naming the guardian in force is refused (`InvalidArgument`): it would change nothing and only hold upgrades back for a timelock, and `cancel_guardian` already drops a change the admin no longer wants.
+47. Admin rotation waits one timelock in force. `propose_admin` writes the earliest acceptance time in a new key, `AdminPendingFrom`, and the 7-day acceptance window starts there, so `AdminProposal` and `admin_proposed` keep their shape and `expires_at` still ends the window; a reader finds the earliest acceptance as `expires_at - ADMIN_PENDING_WINDOW`. A rotation proposed before 3.4.0 has no `AdminPendingFrom` and is accepted as it was proposed, until its `expires_at`; proposing it again puts it under the wait. The guardian can cancel a pending rotation.
+48. A Resolver change waits `RESOLVER_CHANGE_DELAY`, 48 hours, not a timelock: the Resolver approves cosigned releases and settles pools, and a wait of a week or more would hold that work back whenever its address has to change. `set_resolver` keeps its signature and its event, `resolver_set { resolver }`, which now means that Resolver from the ledger's time plus the delay; `resolver_pending()` gives the time. Naming the Resolver in force drops a pending change, so the admin undoes its own change with the call it already has, and the guardian can cancel one too. The `testnet` build sets the delay to 0, as it does the timelocks.
+49. A Resolver or guardian change takes effect at its `effective_at` with no call: reads take the pending entry from then, and the next change to that role moves it into `Resolver` or `Guardian` before writing its own. A call at `effective_at` would need someone to send it and could come late; comparing the time costs nothing. Every check and read of the Resolver, `config()` included, goes through one function, and so does every check of the guardian, so no path reads the stored entry alone.
+50. A stop renews only while a guardian is in force. A renewal is how a stop outlasts `STOP_MAX`, up to the upgrade it waits for, so it is the longest the exits can be held; with a guardian in force, an address other than the admin can lift it and cancel that upgrade. Without a guardian a stop still opens and lasts up to `STOP_MAX`. The refusal is `LimitExceeded`, the error of every other renewal limit, so no error is added.
+51. The admin, the Resolver and the guardian are three addresses, and each change checks its address against the other two roles, in force and pending. With delays, checking only the roles in force would let two changes in waiting, or a change in waiting and an acceptance, land on one address; checking the pending ones too keeps them apart with no check needed at `effective_at`. So `propose_admin` also refuses a pending Resolver, and `set_resolver` a pending admin, besides the guardian. `accept_admin` checks again, which covers a rotation proposed before 3.4.0.
+52. Each guardian call has its own event (`guardian_upgrade_cancelled`, `guardian_stop_lifted`, `guardian_admin_cancelled`, `guardian_resolver_cancelled`) rather than the admin's event with a new field, so no existing event changes shape and an indexer tells the two apart by topic. The guardian's calls need init, since a guardian exists only after it, and run during a pause and a stop, like the admin's configuration calls. The new keys are instance keys like the other roles', and no stored or returned type changes, so `config()` keeps its type and the pending changes and the guardian have reads of their own.
 
 ## 16. Appendix: 1.8.0 key names and event topics
 

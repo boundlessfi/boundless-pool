@@ -19,15 +19,18 @@ use super::events_v1_8_0;
 use super::fixtures::{missing_account, muxed, plain, trustline, Fixture, DEFAULT_FEE_BPS};
 use crate::awards;
 use crate::errors::PoolError;
+use crate::governance;
 use crate::limits::{
-    BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MIN_TIMELOCK, RESOLVER_SETTLE_EXTENSION_MAX,
-    SETTLEMENT_EXECUTE_WINDOW, STOP_MAX,
+    ADMIN_PENDING_WINDOW, BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MIN_TIMELOCK,
+    RESOLVER_CHANGE_DELAY, RESOLVER_SETTLE_EXTENSION_MAX, SETTLEMENT_EXECUTE_WINDOW, STOP_MAX,
+    STOP_RENEWAL_SLACK,
 };
 use crate::releases;
 use crate::storage;
 use crate::types::{
-    Award, AwardItem, Contribution, DueItem, EntryKind, EntryState, FeeMode, Ground, Pool,
-    PoolStatus, PoolTerms, RefundItem, ReleaseEntry, SettlementAction, StopIncident,
+    AdminProposal, Award, AwardItem, Contribution, DueItem, EntryKind, EntryState, FeeMode, Ground,
+    GuardianPending, Pool, PoolStatus, PoolTerms, RefundItem, ReleaseEntry, ResolverPending,
+    SettlementAction, StopIncident, UpgradeProposal,
 };
 
 const STEPS: usize = 64;
@@ -51,6 +54,9 @@ enum Jump {
     Pool(Index, u8, u64),
     Entry(Target),
     Notice(Index),
+    // To a second before, at or after when a role change or the pending
+    // upgrade can take effect.
+    Role(Index, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -157,14 +163,30 @@ enum Op {
     WithdrawSettlement(Index),
     ExpireSettlement(Index),
     SetResolver(Option<Target>),
+    ProposeGuardian(Index),
+    CancelGuardian,
+    Guardian(GuardianAct, bool),
+    ProposeAdmin(Index),
+    AcceptAdmin(bool),
+    ProposeUpgrade,
+    CancelUpgrade,
     Break(Index),
     Fix(Target),
     SweepFees,
     Pause,
     Unpause,
     Stop(u64),
+    Renew(u64),
     LiftStop,
     Advance(Jump),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GuardianAct {
+    CancelUpgrade,
+    LiftStop,
+    CancelAdmin,
+    CancelResolver,
 }
 
 impl Op {
@@ -223,6 +245,7 @@ fn jump() -> impl Strategy<Value = Jump> {
             .prop_map(|(pool, at, offset)| Jump::Pool(pool, at, offset)),
         2 => target().prop_map(Jump::Entry),
         2 => any::<Index>().prop_map(Jump::Notice),
+        4 => (any::<Index>(), 0u64..3).prop_map(|(role, offset)| Jump::Role(role, offset)),
     ]
 }
 
@@ -272,12 +295,26 @@ fn op() -> impl Strategy<Value = Op> {
         1 => index().prop_map(Op::WithdrawSettlement),
         1 => index().prop_map(Op::ExpireSettlement),
         2 => prop::option::of(target()).prop_map(Op::SetResolver),
+        1 => index().prop_map(Op::ProposeGuardian),
+        1 => Just(Op::CancelGuardian),
+        4 => (prop::sample::select(vec![
+                GuardianAct::CancelUpgrade,
+                GuardianAct::LiftStop,
+                GuardianAct::CancelAdmin,
+                GuardianAct::CancelResolver,
+            ]), rare())
+            .prop_map(|(act, stranger)| Op::Guardian(act, stranger)),
+        1 => index().prop_map(Op::ProposeAdmin),
+        3 => rare().prop_map(Op::AcceptAdmin),
+        2 => Just(Op::ProposeUpgrade),
+        1 => Just(Op::CancelUpgrade),
         1 => index().prop_map(Op::Break),
         4 => target().prop_map(Op::Fix),
         1 => Just(Op::SweepFees),
         1 => Just(Op::Pause),
         10 => Just(Op::Unpause),
         1 => (1u64..=72).prop_map(Op::Stop),
+        2 => (0u64..3).prop_map(Op::Renew),
         10 => Just(Op::LiftStop),
         6 => jump().prop_map(Op::Advance),
     ]
@@ -318,9 +355,21 @@ enum Track {
     SettledAwards(usize, Vec<BytesN<32>>),
 }
 
+// Calls on the roles, each checked against its delay (invariant 17) and the
+// guardian's against invariant 26.
+#[derive(Clone, PartialEq)]
+enum Gov {
+    SetResolver(Address),
+    ProposeGuardian(Address),
+    ProposeAdmin(Address),
+    AcceptAdmin,
+    Guardian(GuardianAct),
+}
+
 #[derive(Clone, PartialEq)]
 enum Act {
     Admin,
+    Govern(Gov),
     Fund(usize),
     Allocate(usize, MuxedAddress, i128),
     Claim,
@@ -343,6 +392,23 @@ struct Snapshot {
     balance: i128,
     stopped_until: u64,
     incident: Option<StopIncident>,
+    gov: Governance,
+}
+
+// The roles and the configuration as the spec defines them, computed from the
+// stored entries rather than through the contract's own reads.
+#[derive(Clone, PartialEq)]
+struct Governance {
+    admin: Address,
+    admin_pending: Option<AdminProposal>,
+    admin_from: Option<u64>,
+    resolver: Address,
+    resolver_pending: Option<ResolverPending>,
+    guardian: Option<Address>,
+    guardian_pending: Option<GuardianPending>,
+    proposal: Option<UpgradeProposal>,
+    timelock: u64,
+    settings: (Address, Address, u32, bool, bool),
 }
 
 struct World {
@@ -355,7 +421,9 @@ struct World {
     entries: Vec<(usize, usize, BytesN<32>)>,
     contributions: Vec<(usize, Address, BytesN<32>)>,
     proposals: Vec<Proposal>,
-    resolver: Address,
+    guardians: Vec<Address>,
+    admins: Vec<Address>,
+    upgrade: BytesN<32>,
     cache: RefCell<Option<Snapshot>>,
 }
 
@@ -463,7 +531,7 @@ struct Payouts {
 }
 
 impl World {
-    fn new(fixture: Fixture, kinds: &[Kind]) -> World {
+    fn new(fixture: Fixture, kinds: &[Kind], guarded: bool) -> World {
         // Two payees the issuer can deauthorize also back pools, so a refund
         // can meet a receiver the token refuses.
         let contract = fixture.deployed_contract();
@@ -505,7 +573,9 @@ impl World {
         ];
         let mut world = World {
             stranger: fixture.account(),
-            resolver: fixture.resolver.clone(),
+            guardians: vec![fixture.account(), fixture.account()],
+            admins: vec![fixture.admin.clone(), fixture.account(), fixture.account()],
+            upgrade: fixture.hash(),
             fixture,
             backers,
             payees,
@@ -516,6 +586,14 @@ impl World {
             proposals: Vec::new(),
             cache: RefCell::default(),
         };
+        // A guardian proposed at the start. Most cases begin once it is in
+        // force; the rest reach it with the first jump of a timelock or more.
+        let guardian = world.guardians[0].clone();
+        assert_eq!(world.propose_guardian(false, guardian), Ok(()));
+        if guarded {
+            let change = world.snapshot().gov.guardian_pending.unwrap();
+            world.set_time(change.effective_at);
+        }
         for kind in kinds {
             world.apply(&Op::Create(*kind));
             let pool = world.pools.len() - 1;
@@ -532,6 +610,14 @@ impl World {
             }
         }
         world
+    }
+
+    fn propose_guardian(&mut self, exit: bool, guardian: Address) -> Outcome {
+        let admin = self.admin_address();
+        let act = Act::Govern(Gov::ProposeGuardian(guardian.clone()));
+        self.step(exit, act, Vec::new(), |fixture| {
+            outcome(fixture.client.try_propose_guardian(&admin, &guardian))
+        })
     }
 
     fn seed_award(&mut self, pool: usize) {
@@ -637,9 +723,58 @@ impl World {
             balance: 0,
             stopped_until: storage::stopped_until(env),
             incident: storage::stop_incident(env),
+            gov: Self::governance(env),
         });
         snapshot.balance = TokenClient::new(env, &token).balance(&self.fixture.pool);
         snapshot
+    }
+
+    fn governance(env: &Env) -> Governance {
+        let now = env.ledger().timestamp();
+        let resolver_pending = storage::resolver_pending(env);
+        let guardian_pending = storage::guardian_pending(env);
+        let resolver = match &resolver_pending {
+            Some(change) if now >= change.effective_at => change.resolver.clone(),
+            _ => storage::resolver(env).unwrap(),
+        };
+        let guardian = match &guardian_pending {
+            Some(change) if now >= change.effective_at => Some(change.guardian.clone()),
+            _ => storage::guardian(env),
+        };
+        // Every check of a role goes through the contract's reads, which must
+        // agree with the spec's rule (section 4, rule 7).
+        assert_eq!(governance::resolver_in_force(env), Some(resolver.clone()));
+        assert_eq!(governance::guardian_in_force(env), guardian);
+        let timelock = match storage::timelock_pending(env) {
+            Some(change) if now >= change.effective_at => change.secs,
+            _ => storage::timelock_secs(env).unwrap(),
+        };
+        Governance {
+            admin: storage::admin(env).unwrap(),
+            admin_pending: storage::admin_pending(env),
+            admin_from: storage::admin_pending_from(env),
+            resolver,
+            resolver_pending: resolver_pending.filter(|change| now < change.effective_at),
+            guardian,
+            guardian_pending: guardian_pending.filter(|change| now < change.effective_at),
+            proposal: storage::upgrade_proposal(env),
+            timelock,
+            settings: (
+                storage::fee_account(env).unwrap(),
+                storage::fee_authority(env).unwrap(),
+                storage::default_fee_bps(env).unwrap(),
+                storage::entries_paused(env),
+                storage::upgrades_renounced(env),
+            ),
+        }
+    }
+
+    fn resolver(&self) -> Address {
+        self.snapshot().gov.resolver
+    }
+
+    fn admin_address(&self) -> Address {
+        self.snapshot().gov.admin
     }
 
     fn pool_awards(&self, pool: usize) -> Vec<usize> {
@@ -672,7 +807,7 @@ impl World {
         let base = recipient.address();
         let payee = self.payees.iter().find(|payee| payee.to == *recipient);
         payee.is_some_and(|payee| payee.refused)
-            || base == self.resolver
+            || base == self.resolver()
             || (base == pool.owner && !pool.cosign)
             || (manager_refused && pool.manager.as_ref() == Some(&base))
     }
@@ -945,7 +1080,7 @@ impl World {
                     entry.state == EntryState::Pending && entry.kind == EntryKind::AwaitingApproval
                 })?;
                 let (pid, id, release) = self.entry_ids(entry);
-                let resolver = self.resolver.clone();
+                let resolver = self.resolver();
                 let award = self.entries[entry].1;
                 self.run(op, Act::ApproveRelease(award), Vec::new(), |fixture| {
                     outcome(
@@ -1087,7 +1222,7 @@ impl World {
             Op::ExtendGoalBy { pool, days } => {
                 let pool = pick(&self.pools, &pool)?;
                 let goal_by = self.snapshot().pools[pool].goal_by?;
-                let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver.clone());
+                let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver());
                 self.run(op, Act::Other, Vec::new(), |fixture| {
                     outcome(fixture.client.try_extend_goal_by(
                         &resolver,
@@ -1104,7 +1239,7 @@ impl World {
                 let pool = pick(&self.pools, &pool)?;
                 let settle_by = self.snapshot().pools[pool].settle_by;
                 let by = if by_resolver {
-                    self.resolver.clone()
+                    self.resolver()
                 } else {
                     self.pools[pool].owner.clone()
                 };
@@ -1142,7 +1277,7 @@ impl World {
             }
             Op::DeclineSettlementRequest(pool) => {
                 let pool = pick(&self.pools, &pool)?;
-                let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver.clone());
+                let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver());
                 self.run(op, Act::Decline(pool), Vec::new(), |fixture| {
                     outcome(
                         fixture
@@ -1186,7 +1321,7 @@ impl World {
                         _ => None,
                     })
                     .collect();
-                let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver.clone());
+                let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver());
                 let tracks = vec![Track::SettledAwards(pool, awards)];
                 self.run(op, Act::Settle(proposal), tracks, |fixture| {
                     outcome(
@@ -1199,7 +1334,7 @@ impl World {
             Op::WithdrawSettlement(proposal) => {
                 let proposal = &self.proposals[pick(&self.proposals, &proposal)?];
                 let (pid, id) = (self.pools[proposal.pool].pid.clone(), proposal.id.clone());
-                let resolver = self.resolver.clone();
+                let resolver = self.resolver();
                 self.run(op, Act::Other, Vec::new(), |fixture| {
                     outcome(fixture.client.try_withdraw_settlement(&resolver, &pid, &id))
                 })
@@ -1228,14 +1363,89 @@ impl World {
                     }
                     None => self.fixture.resolver.clone(),
                 };
-                let (admin, chosen) = (self.fixture.admin.clone(), resolver.clone());
-                let result = self.run(op, Act::Admin, Vec::new(), |fixture| {
-                    outcome(fixture.client.try_set_resolver(&admin, &chosen))
-                });
-                if result.is_ok() {
-                    self.resolver = resolver;
-                }
-                result
+                let admin = self.admin_address();
+                let act = Act::Govern(Gov::SetResolver(resolver.clone()));
+                self.run(op, act, Vec::new(), |fixture| {
+                    outcome(fixture.client.try_set_resolver(&admin, &resolver))
+                })
+            }
+            Op::ProposeGuardian(index) => {
+                // A fresh guardian, or one of the roles it must differ from.
+                let gov = self.snapshot().gov;
+                let candidates: Vec<Address> = self
+                    .guardians
+                    .iter()
+                    .cloned()
+                    .chain([gov.admin.clone(), gov.resolver.clone()])
+                    .collect();
+                let guardian = candidates[index.index(candidates.len())].clone();
+                self.propose_guardian(op.open_during_pause(), guardian)
+            }
+            Op::CancelGuardian => {
+                let admin = self.admin_address();
+                self.admin(op, |fixture| {
+                    outcome(fixture.client.try_cancel_guardian(&admin))
+                })
+            }
+            Op::Guardian(act, stranger) => {
+                let guardian = match self.snapshot().gov.guardian {
+                    Some(guardian) if !stranger => guardian,
+                    _ => self.stranger.clone(),
+                };
+                self.run(op, Act::Govern(Gov::Guardian(act)), Vec::new(), |fixture| {
+                    let client = &fixture.client;
+                    outcome(match act {
+                        GuardianAct::CancelUpgrade => client.try_guardian_cancel_upgrade(&guardian),
+                        GuardianAct::LiftStop => client.try_guardian_lift_stop(&guardian),
+                        GuardianAct::CancelAdmin => client.try_guardian_cancel_admin(&guardian),
+                        GuardianAct::CancelResolver => {
+                            client.try_guardian_cancel_resolver(&guardian)
+                        }
+                    })
+                })
+            }
+            Op::ProposeAdmin(index) => {
+                let gov = self.snapshot().gov;
+                let candidates: Vec<Address> = self
+                    .admins
+                    .iter()
+                    .cloned()
+                    .chain([gov.resolver.clone()])
+                    .chain(gov.guardian.clone())
+                    .collect();
+                let new_admin = candidates[index.index(candidates.len())].clone();
+                let act = Act::Govern(Gov::ProposeAdmin(new_admin.clone()));
+                self.run(op, act, Vec::new(), |fixture| {
+                    outcome(fixture.client.try_propose_admin(&gov.admin, &new_admin))
+                })
+            }
+            Op::AcceptAdmin(stranger) => {
+                let new_admin = match self.snapshot().gov.admin_pending {
+                    Some(proposal) if !stranger => proposal.admin,
+                    _ => self.stranger.clone(),
+                };
+                self.run(op, Act::Govern(Gov::AcceptAdmin), Vec::new(), |fixture| {
+                    outcome(fixture.client.try_accept_admin(&new_admin))
+                })
+            }
+            // Proposed and cancelled, never applied: the proposal is what a
+            // stop renews against and what the guardian cancels.
+            Op::ProposeUpgrade => {
+                let (admin, wasm_hash) = (self.admin_address(), self.upgrade.clone());
+                let version = self.fixture.text("next");
+                self.admin(op, |fixture| {
+                    outcome(
+                        fixture
+                            .client
+                            .try_propose_upgrade(&admin, &wasm_hash, &version),
+                    )
+                })
+            }
+            Op::CancelUpgrade => {
+                let admin = self.admin_address();
+                self.admin(op, |fixture| {
+                    outcome(fixture.client.try_cancel_upgrade(&admin))
+                })
             }
             Op::Break(payee) => {
                 // A payee, which may also back a pool, or a pool's owner.
@@ -1282,22 +1492,40 @@ impl World {
                     outcome(fixture.client.try_sweep_fees(&token))
                 })
             }
-            Op::Pause => self.admin(op, |fixture| {
-                outcome(fixture.client.try_pause_entries(&fixture.admin))
-            }),
-            Op::Unpause => self.admin(op, |fixture| {
-                outcome(fixture.client.try_unpause(&fixture.admin))
-            }),
-            Op::Stop(hours) => self.admin(op, |fixture| {
-                outcome(
-                    fixture
-                        .client
-                        .try_stop(&fixture.admin, &(now + hours * HOUR)),
-                )
-            }),
-            Op::LiftStop => self.admin(op, |fixture| {
-                outcome(fixture.client.try_lift_stop(&fixture.admin))
-            }),
+            Op::Pause => {
+                let admin = self.admin_address();
+                self.admin(op, |fixture| {
+                    outcome(fixture.client.try_pause_entries(&admin))
+                })
+            }
+            Op::Unpause => {
+                let admin = self.admin_address();
+                self.admin(op, |fixture| outcome(fixture.client.try_unpause(&admin)))
+            }
+            Op::Stop(hours) => {
+                let admin = self.admin_address();
+                self.admin(op, |fixture| {
+                    outcome(fixture.client.try_stop(&admin, &(now + hours * HOUR)))
+                })
+            }
+            // A stop renewed to a second before, at or after its cap.
+            Op::Renew(offset) => {
+                let snapshot = self.snapshot();
+                let proposal = snapshot.gov.proposal.as_ref()?;
+                if now >= snapshot.stopped_until {
+                    return None;
+                }
+                let until =
+                    (proposal.executable_at + STOP_RENEWAL_SLACK + offset).checked_sub(1)?;
+                let admin = snapshot.gov.admin.clone();
+                self.admin(op, |fixture| {
+                    outcome(fixture.client.try_stop(&admin, &until))
+                })
+            }
+            Op::LiftStop => {
+                let admin = self.admin_address();
+                self.admin(op, |fixture| outcome(fixture.client.try_lift_stop(&admin)))
+            }
             Op::Advance(jump) => {
                 let to = self.jump_target(&jump)?;
                 if to <= now {
@@ -1325,10 +1553,11 @@ impl World {
 
     fn recipient(&self, pool: usize, (refused, index): &(bool, Index)) -> MuxedAddress {
         let owner = plain(&self.pools[pool].owner);
+        let resolver = self.resolver();
         let candidates: Vec<MuxedAddress> = self
             .payees
             .iter()
-            .filter(|payee| (payee.refused || payee.to.address() == self.resolver) == *refused)
+            .filter(|payee| (payee.refused || payee.to.address() == resolver) == *refused)
             .map(|payee| payee.to.clone())
             .chain(refused.then_some(owner))
             .collect();
@@ -1423,6 +1652,23 @@ impl World {
                 let entry = &snapshot.entries
                     [self.entry_target(entry, |entry| entry.state == EntryState::Pending)?];
                 Some(entry.not_before)
+            }
+            Jump::Role(role, by) => {
+                let gov = &snapshot.gov;
+                let times: Vec<u64> = [
+                    gov.admin_from,
+                    gov.guardian_pending
+                        .as_ref()
+                        .map(|change| change.effective_at),
+                    gov.resolver_pending
+                        .as_ref()
+                        .map(|change| change.effective_at),
+                    gov.proposal.as_ref().map(|proposal| proposal.executable_at),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                offset(times[pick(&times, role)?], *by)
             }
         }
     }
@@ -1592,7 +1838,7 @@ impl World {
         }
         let id = self.fixture.hash();
         let hash = self.fixture.actions_hash(&actions);
-        let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver.clone());
+        let (pid, resolver) = (self.pools[pool].pid.clone(), self.resolver());
         let proposal = Proposal {
             pool,
             id: id.clone(),
@@ -1613,11 +1859,34 @@ impl World {
     fn check(&self, step: &Step) {
         let (before, after) = (step.before, step.after);
         self.check_books(after);
+        let roles = &after.gov;
+        assert!(
+            roles.admin != roles.resolver
+                && roles.guardian.as_ref() != Some(&roles.admin)
+                && roles.guardian.as_ref() != Some(&roles.resolver),
+            "invariant 26"
+        );
         if let Some(incident) = &after.incident {
-            assert!(
-                after.stopped_until <= incident.started_at + STOP_MAX,
-                "invariant 17"
-            );
+            let last = before.incident.as_ref();
+            let same = last.is_some_and(|last| last.started_at == incident.started_at);
+            if same && after.stopped_until > before.stopped_until {
+                // A renewal: once per incident and per proposal, while an
+                // upgrade is pending and a guardian is in force.
+                let proposal = before.gov.proposal.as_ref().expect("invariant 17");
+                assert!(
+                    !last.unwrap().renewed
+                        && incident.renewed
+                        && !proposal.stop_renewed
+                        && before.gov.guardian.is_some()
+                        && after.stopped_until <= proposal.executable_at + STOP_RENEWAL_SLACK,
+                    "invariant 17"
+                );
+            } else if !incident.renewed {
+                assert!(
+                    after.stopped_until <= incident.started_at + STOP_MAX,
+                    "invariant 17"
+                );
+            }
             if let Some(last) = before.incident.as_ref() {
                 assert!(
                     incident.started_at == last.started_at
@@ -1634,7 +1903,8 @@ impl World {
             return;
         }
         assert!(step.auths <= 1, "invariant 18");
-        if *step.act == Act::Admin {
+        self.check_governance(step);
+        if matches!(step.act, Act::Admin | Act::Govern(_)) {
             assert!(
                 before.pools == after.pools
                     && before.awards == after.awards
@@ -1646,6 +1916,73 @@ impl World {
         }
         self.check_history(step);
         self.check_events(step);
+    }
+
+    fn check_governance(&self, step: &Step) {
+        let (before, after) = (&step.before.gov, &step.after.gov);
+        let now = step.after.now;
+        // Only an acceptance changes the admin, and no call changes the
+        // Resolver or the guardian in force: each change waits its delay.
+        if after.admin != before.admin {
+            assert!(*step.act == Act::Govern(Gov::AcceptAdmin), "invariant 17");
+        }
+        assert!(
+            after.resolver == before.resolver && after.guardian == before.guardian,
+            "invariant 17"
+        );
+        let Act::Govern(gov) = step.act else {
+            return;
+        };
+        match gov {
+            Gov::SetResolver(resolver) => {
+                let change = (*resolver != before.resolver).then(|| ResolverPending {
+                    resolver: resolver.clone(),
+                    effective_at: now + RESOLVER_CHANGE_DELAY,
+                });
+                assert_eq!(after.resolver_pending, change, "invariant 17");
+            }
+            Gov::ProposeGuardian(guardian) => {
+                let change = GuardianPending {
+                    guardian: guardian.clone(),
+                    effective_at: now + before.timelock,
+                };
+                assert_eq!(after.guardian_pending, Some(change), "invariant 17");
+            }
+            Gov::ProposeAdmin(admin) => {
+                let from = now + before.timelock;
+                let proposal = AdminProposal {
+                    admin: admin.clone(),
+                    expires_at: from + ADMIN_PENDING_WINDOW,
+                };
+                assert_eq!(after.admin_from, Some(from), "invariant 17");
+                assert_eq!(after.admin_pending, Some(proposal), "invariant 17");
+            }
+            Gov::AcceptAdmin => {
+                let proposal = before.admin_pending.as_ref().unwrap();
+                assert!(
+                    before.admin_from.is_some_and(|from| now >= from)
+                        && now < proposal.expires_at
+                        && after.admin == proposal.admin,
+                    "invariant 17"
+                );
+            }
+            Gov::Guardian(act) => {
+                // Money stays where it was and nothing changes but the one
+                // thing the call ends.
+                assert!(before.guardian.is_some(), "invariant 26");
+                let mut expected = step.before.clone();
+                match act {
+                    GuardianAct::CancelUpgrade => expected.gov.proposal = None,
+                    GuardianAct::LiftStop => expected.stopped_until = now,
+                    GuardianAct::CancelAdmin => {
+                        expected.gov.admin_pending = None;
+                        expected.gov.admin_from = None;
+                    }
+                    GuardianAct::CancelResolver => expected.gov.resolver_pending = None,
+                }
+                assert!(*step.after == expected, "invariant 26");
+            }
+        }
     }
 
     fn check_history(&self, step: &Step) {
@@ -2037,7 +2374,10 @@ impl World {
         assert_eq!(fee, charged, "invariant 13");
         assert!(paid == 0 || paid == gross - fee, "invariant 19");
         if let Act::ApproveRelease(_) | Act::Settle(_) = step.act {
-            assert!(record.recipient.address() != self.resolver, "invariant 14");
+            assert!(
+                record.recipient.address() != self.resolver(),
+                "invariant 14"
+            );
         }
         if let Act::Settle(proposal) = step.act {
             assert!(
@@ -2279,9 +2619,10 @@ pub fn check_random_call_sequences(
     let cases = (
         prop::collection::vec(kind(), 1..=3),
         prop::collection::vec(op(), STEPS / 2..=STEPS),
+        prop::bool::weighted(0.75),
     );
-    let outcome = TestRunner::new(config).run(&cases, |(kinds, ops)| {
-        let mut world = World::new(fixture(), &kinds);
+    let outcome = TestRunner::new(config).run(&cases, |(kinds, ops, guarded)| {
+        let mut world = World::new(fixture(), &kinds, guarded);
         for op in &ops {
             world.apply(op);
         }

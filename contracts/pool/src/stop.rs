@@ -4,6 +4,7 @@ use soroban_sdk::{Address, Env};
 use crate::access;
 use crate::errors::PoolError;
 use crate::events;
+use crate::governance;
 use crate::limits::{STOP_MAX, STOP_RENEWAL_SLACK};
 use crate::storage;
 use crate::types::{StopIncident, StopState};
@@ -57,6 +58,11 @@ fn open_incident(env: &Env, until: u64) -> Result<(), PoolError> {
 }
 
 fn renew_incident(env: &Env, until: u64) -> Result<(), PoolError> {
+    // Someone besides the admin can always end a renewed stop, and cancel the
+    // upgrade it waits for.
+    if governance::guardian_in_force(env).is_none() {
+        return Err(PoolError::LimitExceeded);
+    }
     let mut incident = storage::stop_incident(env).ok_or(PoolError::LimitExceeded)?;
     let mut proposal = storage::upgrade_proposal(env).ok_or(PoolError::LimitExceeded)?;
     if incident.renewed
@@ -75,12 +81,25 @@ fn renew_incident(env: &Env, until: u64) -> Result<(), PoolError> {
 
 pub(crate) fn lift(env: &Env, admin: Address) -> Result<(), PoolError> {
     access::require_admin(env, &admin)?;
+    end_holding(env)?;
+    events::StopLifted {}.publish(env);
+    storage::extend_instance(env);
+    Ok(())
+}
+
+pub(crate) fn guardian_lift(env: &Env, guardian: Address) -> Result<(), PoolError> {
+    access::require_guardian(env, &guardian)?;
+    end_holding(env)?;
+    events::GuardianStopLifted {}.publish(env);
+    storage::extend_instance(env);
+    Ok(())
+}
+
+fn end_holding(env: &Env) -> Result<(), PoolError> {
     if !holds(env) {
         return Err(PoolError::WrongState);
     }
     storage::set_stopped_until(env, env.ledger().timestamp());
-    events::StopLifted {}.publish(env);
-    storage::extend_instance(env);
     Ok(())
 }
 

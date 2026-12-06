@@ -74,7 +74,7 @@ pub(crate) fn approve_release(
 ) -> Result<(), PoolError> {
     access::require_running(env)?;
     let mut pool = access::open_pool(env, &pid)?;
-    access::authorize(&resolver, storage::resolver(env))?;
+    access::authorize_resolver(env, &resolver)?;
     let entry = entry(env, &pid, &award, &release)?;
     if entry.kind != EntryKind::AwaitingApproval || entry.state != EntryState::Pending {
         return Err(PoolError::WrongState);

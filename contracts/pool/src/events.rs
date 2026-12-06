@@ -109,6 +109,36 @@ pub struct UpgradeCompleted {
 pub struct UpgradesRenounced {}
 
 #[contractevent]
+pub struct GuardianProposed {
+    pub guardian: Address,
+    pub effective_at: u64,
+}
+
+#[contractevent]
+pub struct GuardianProposalCancelled {
+    pub guardian: Address,
+}
+
+// The guardian's own events, so a reader tells its calls from the admin's.
+#[contractevent]
+pub struct GuardianUpgradeCancelled {
+    pub wasm_hash: BytesN<32>,
+}
+
+#[contractevent]
+pub struct GuardianStopLifted {}
+
+#[contractevent]
+pub struct GuardianAdminCancelled {
+    pub admin: Address,
+}
+
+#[contractevent]
+pub struct GuardianResolverCancelled {
+    pub resolver: Address,
+}
+
+#[contractevent]
 pub struct PoolCreated {
     #[topic]
     pub pid: BytesN<32>,

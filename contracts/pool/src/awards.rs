@@ -5,6 +5,7 @@ use crate::access;
 use crate::address::{self, PayeeContext};
 use crate::errors::PoolError;
 use crate::events;
+use crate::governance;
 use crate::limits::{MAX_DUE_ITEMS, SETTLEMENT_AWARD_ID_BYTE};
 use crate::math;
 use crate::payout::{self, Payout};
@@ -196,7 +197,7 @@ pub(crate) fn payee_context(
     let mut roles = vec![
         env,
         storage::fee_account(env).ok_or(missing)?,
-        storage::resolver(env).ok_or(missing)?,
+        governance::resolver_in_force(env).ok_or(missing)?,
         storage::admin(env).ok_or(missing)?,
         storage::fee_authority(env).ok_or(missing)?,
     ];

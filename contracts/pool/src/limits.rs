@@ -43,6 +43,12 @@ pub const PRE_INIT_TIMELOCK: u64 = DAY;
 #[cfg(feature = "testnet")]
 pub const PRE_INIT_TIMELOCK: u64 = 0;
 
+// How long a Resolver change waits before it is in force.
+#[cfg(not(feature = "testnet"))]
+pub const RESOLVER_CHANGE_DELAY: u64 = 48 * HOUR;
+#[cfg(feature = "testnet")]
+pub const RESOLVER_CHANGE_DELAY: u64 = 0;
+
 pub const MAX_TIMELOCK: u64 = 30 * DAY;
 pub const UPGRADE_APPLY_WINDOW: u64 = 30 * DAY;
 pub const ADMIN_PENDING_WINDOW: u64 = 7 * DAY;

@@ -40,6 +40,27 @@ pub fn assert_every_entrypoint_but_version_and_upgrades_needs_init(fixture: &Fix
         refused
     );
     assert_eq!(
+        contract_error(client.try_propose_guardian(admin, &other)),
+        refused
+    );
+    assert_eq!(contract_error(client.try_cancel_guardian(admin)), refused);
+    assert_eq!(
+        contract_error(client.try_guardian_cancel_upgrade(&other)),
+        refused
+    );
+    assert_eq!(
+        contract_error(client.try_guardian_lift_stop(&other)),
+        refused
+    );
+    assert_eq!(
+        contract_error(client.try_guardian_cancel_admin(&other)),
+        refused
+    );
+    assert_eq!(
+        contract_error(client.try_guardian_cancel_resolver(&other)),
+        refused
+    );
+    assert_eq!(
         contract_error(client.try_add_token(admin, &token, &None)),
         refused
     );
@@ -171,6 +192,9 @@ pub fn assert_every_entrypoint_but_version_and_upgrades_needs_init(fixture: &Fix
     );
     assert_eq!(contract_error(client.try_config()), refused);
     assert_eq!(contract_error(client.try_admin_pending()), refused);
+    assert_eq!(contract_error(client.try_resolver_pending()), refused);
+    assert_eq!(contract_error(client.try_guardian()), refused);
+    assert_eq!(contract_error(client.try_guardian_pending()), refused);
     assert_eq!(contract_error(client.try_pool_key(&other, &hash)), refused);
     assert_eq!(contract_error(client.try_token_info(&token)), refused);
     assert_eq!(contract_error(client.try_stop_state()), refused);

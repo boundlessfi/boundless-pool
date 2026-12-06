@@ -1637,7 +1637,7 @@ fn the_resolver_never_settles_a_request_to_itself() {
     let fixture = &program.fixture;
     let builder = item.recipient.address();
     let release = program.disputed(&item, 400);
-    fixture.client.set_resolver(&fixture.admin, &builder);
+    fixture.change_resolver(&builder);
     let actions = fixture.actions([SettlementAction::PayRequest(
         item.award.clone(),
         release.clone(),
@@ -1666,9 +1666,7 @@ fn the_resolver_never_settles_a_request_to_itself() {
         SettlementState::Proposed
     );
     fixture.assert_books();
-    fixture
-        .client
-        .set_resolver(&fixture.admin, &fixture.resolver);
+    fixture.change_resolver(&fixture.resolver);
     program.execute(&settlement, &actions);
 
     assert_eq!(fixture.balance(&builder), 400);
@@ -1976,7 +1974,7 @@ fn a_resolver_named_after_its_award_is_paid_but_never_awarded() {
     let colleague = fixture.holder(0);
     let item = fixture.item(&colleague, 300);
     program.award([item.clone()]);
-    fixture.client.set_resolver(&fixture.admin, &colleague);
+    fixture.change_resolver(&colleague);
 
     fixture.client.release(
         &program.owner,

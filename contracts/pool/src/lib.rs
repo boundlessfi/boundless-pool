@@ -11,6 +11,7 @@ pub mod errors;
 mod events;
 mod fees;
 mod funding;
+mod governance;
 mod init;
 pub mod limits;
 mod math;
@@ -43,9 +44,9 @@ use soroban_sdk::{contract, contractimpl, contractmeta, Address, BytesN, Env, St
 use crate::errors::PoolError;
 use crate::limits::VERSION;
 use crate::types::{
-    AdminProposal, Award, AwardItem, ConfigView, Contribution, Ground, Pool, PoolConfig, PoolTerms,
-    RefundItem, ReleaseEntry, Settlement, SettlementAction, StopState, TimelockChange, TokenInfo,
-    UpgradeProposal,
+    AdminProposal, Award, AwardItem, ConfigView, Contribution, Ground, GuardianPending, Pool,
+    PoolConfig, PoolTerms, RefundItem, ReleaseEntry, ResolverPending, Settlement, SettlementAction,
+    StopState, TimelockChange, TokenInfo, UpgradeProposal,
 };
 
 contractmeta!(key = "version", val = env!("CARGO_PKG_VERSION"));
@@ -119,6 +120,30 @@ impl PoolContract {
 
     pub fn set_resolver(env: Env, admin: Address, resolver: Address) -> Result<(), PoolError> {
         configuration::set_resolver(&env, admin, resolver)
+    }
+
+    pub fn propose_guardian(env: Env, admin: Address, guardian: Address) -> Result<(), PoolError> {
+        governance::propose_guardian(&env, admin, guardian)
+    }
+
+    pub fn cancel_guardian(env: Env, admin: Address) -> Result<(), PoolError> {
+        governance::cancel_guardian(&env, admin)
+    }
+
+    pub fn guardian_cancel_upgrade(env: Env, guardian: Address) -> Result<(), PoolError> {
+        upgrade::guardian_cancel(&env, guardian)
+    }
+
+    pub fn guardian_lift_stop(env: Env, guardian: Address) -> Result<(), PoolError> {
+        stop::guardian_lift(&env, guardian)
+    }
+
+    pub fn guardian_cancel_admin(env: Env, guardian: Address) -> Result<(), PoolError> {
+        governance::cancel_admin(&env, guardian)
+    }
+
+    pub fn guardian_cancel_resolver(env: Env, guardian: Address) -> Result<(), PoolError> {
+        governance::cancel_resolver(&env, guardian)
     }
 
     pub fn add_token(
@@ -436,6 +461,21 @@ impl PoolContract {
 
     pub fn admin_pending(env: Env) -> Result<Option<AdminProposal>, PoolError> {
         configuration::admin_pending(&env)
+    }
+
+    pub fn resolver_pending(env: Env) -> Result<Option<ResolverPending>, PoolError> {
+        access::require_initialized(&env)?;
+        Ok(governance::resolver_pending(&env))
+    }
+
+    pub fn guardian(env: Env) -> Result<Option<Address>, PoolError> {
+        access::require_initialized(&env)?;
+        Ok(governance::guardian_in_force(&env))
+    }
+
+    pub fn guardian_pending(env: Env) -> Result<Option<GuardianPending>, PoolError> {
+        access::require_initialized(&env)?;
+        Ok(governance::guardian_pending(&env))
     }
 
     pub fn pool_key(

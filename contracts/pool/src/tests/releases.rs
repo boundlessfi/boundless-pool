@@ -742,7 +742,7 @@ fn the_resolver_never_approves_a_release_to_itself() {
         .client
         .release(&grant.owner, &grant.pid, &item.award, &release, &1_000, &0);
     fixture.track_release(&grant.pid, &item.award, &release);
-    fixture.client.set_resolver(&fixture.admin, &colleague);
+    fixture.change_resolver(&colleague);
 
     assert_eq!(
         contract_error(fixture.client.try_approve_release(
@@ -754,9 +754,7 @@ fn the_resolver_never_approves_a_release_to_itself() {
         PoolError::RefusedPayee
     );
     fixture.assert_books();
-    fixture
-        .client
-        .set_resolver(&fixture.admin, &fixture.resolver);
+    fixture.change_resolver(&fixture.resolver);
     fixture
         .client
         .approve_release(&fixture.resolver, &grant.pid, &item.award, &release);
