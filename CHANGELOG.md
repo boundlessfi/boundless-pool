@@ -22,6 +22,7 @@ All notable changes to this contract. The format follows [Keep a Changelog](http
 - Award ids whose first byte is `0xFF` are reserved for settlements.
 - An upgrade back to events 1.8.0's Wasm is refused once the contract has been funded.
 - The release Wasm is the same whether it is built on amd64 or arm64, and a release fails if the two differ. Releases up to 3.3.0 rebuild only with the build script at their own tag.
+- The guardian can lift a stop only once the admin has renewed it; the admin's first stop of an incident runs its course.
 
 ## 3.3.0 - 2026-12-05
 

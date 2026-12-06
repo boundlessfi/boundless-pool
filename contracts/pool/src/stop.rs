@@ -89,6 +89,13 @@ pub(crate) fn lift(env: &Env, admin: Address) -> Result<(), PoolError> {
 
 pub(crate) fn guardian_lift(env: &Env, guardian: Address) -> Result<(), PoolError> {
     access::require_guardian(env, &guardian)?;
+    // The admin's first stop of an incident runs its course, at most
+    // STOP_MAX. The guardian ends a stop only once it has been renewed, the
+    // one way a stop holds the exits past STOP_MAX.
+    let renewed = storage::stop_incident(env).is_some_and(|incident| incident.renewed);
+    if !renewed {
+        return Err(PoolError::WrongState);
+    }
     end_holding(env)?;
     events::GuardianStopLifted {}.publish(env);
     storage::extend_instance(env);

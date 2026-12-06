@@ -1404,6 +1404,18 @@ impl World {
                 })
             }
             Op::Guardian(act, stranger) => {
+                // Only a renewed stop lifts, so while a stop holds the admin
+                // first proposes an upgrade if none is pending and renews the
+                // stop to its cap, each a step of its own.
+                if act == GuardianAct::LiftStop && !stranger {
+                    let snapshot = self.snapshot();
+                    if now < snapshot.stopped_until {
+                        if snapshot.gov.proposal.is_none() {
+                            self.apply(&Op::ProposeUpgrade);
+                        }
+                        self.apply(&Op::Renew(1));
+                    }
+                }
                 let guardian = match self.snapshot().gov.guardian {
                     Some(guardian) if !stranger => guardian,
                     _ => self.stranger.clone(),
@@ -2027,7 +2039,16 @@ impl World {
                 let mut expected = step.before.clone();
                 match act {
                     GuardianAct::CancelUpgrade => expected.gov.proposal = None,
-                    GuardianAct::LiftStop => expected.stopped_until = now,
+                    GuardianAct::LiftStop => {
+                        // Only a renewed stop: the admin's first runs its
+                        // course.
+                        let incident = step.before.incident.as_ref();
+                        assert!(
+                            incident.is_some_and(|incident| incident.renewed),
+                            "invariant 26"
+                        );
+                        expected.stopped_until = now;
+                    }
                     GuardianAct::CancelAdmin => {
                         expected.gov.admin_pending = None;
                         expected.gov.admin_from = None;
