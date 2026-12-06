@@ -1,0 +1,95 @@
+# Posts a published release to the staff Discord's #releases channel. Called by
+# release.yml once the release is out; a manual run posts the latest release (or
+# the tag given) as a marked test, so the post can be checked without a release.
+name: Announce release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      DISCORD_RELEASES_WEBHOOK:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to post as a test (empty for the latest)
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  announce:
+    name: Post to Discord
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Post the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+          TAG: ${{ inputs.tag }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' }}
+          # every release upgrades these in place, so the addresses never change
+          TESTNET_CONTRACT: CAG37NQNP6RY7X5PFTZQWAVTJN4FF4QWXZABOIL546VLGKE264GHZF6G
+          MAINNET_CONTRACT: CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            if [ "$TEST" = true ]; then
+              echo "::error::DISCORD_RELEASES_WEBHOOK is not set"
+              exit 1
+            fi
+            echo "::notice::DISCORD_RELEASES_WEBHOOK is not set; nothing posted"
+            exit 0
+          fi
+          if [[ ! $WEBHOOK =~ ^https://((ptb|canary)\.)?discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::DISCORD_RELEASES_WEBHOOK is not a Discord webhook URL"
+            exit 1
+          fi
+          if [ -n "$TAG" ] && [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like v1.2.3"
+            exit 1
+          fi
+
+          release=$(gh release view ${TAG:+"$TAG"} --repo "$GITHUB_REPOSITORY" --json tagName,url)
+          tag=$(jq -r .tagName <<<"$release")
+          url=$(jq -r .url <<<"$release")
+          wasm=$(gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output - \
+            | sed -n 's/  boundless_pool.wasm$//p')
+          if [[ ! $wasm =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::no boundless_pool.wasm line in the SHA256SUMS of $tag"
+            exit 1
+          fi
+
+          jq -n --arg tag "$tag" --arg url "$url" --arg wasm "$wasm" --arg test "$TEST" \
+            --arg testnet "$TESTNET_CONTRACT" --arg mainnet "$MAINNET_CONTRACT" '
+            def contract($network; $id):
+              "[\($id[0:6])...\($id[-4:])](https://stellar.expert/explorer/\($network)/contract/\($id))";
+            {
+              allowed_mentions: { parse: [] },
+              embeds: [{
+                title: ((if $test == "true" then "Test: " else "" end) + "boundless-pool " + $tag),
+                url: $url,
+                color: (if $test == "true" then 9807270 else 3075498 end),
+                description: ([
+                  "Published on GitHub. A contract runs it only after its upgrade.",
+                  "",
+                  "**Wasm sha256**",
+                  "`\($wasm)`",
+                  "",
+                  "**Stellar Expert**",
+                  "Mainnet: \(contract("public"; $mainnet))",
+                  "Testnet: \(contract("testnet"; $testnet)) (runs the testnet build of this tag, so its hash differs)"
+                ] | join("\n"))
+              } + (if $test == "true"
+                    then { footer: { text: "Test post from a manual run. No release was cut." } }
+                    else {} end)]
+            }' > payload.json
+
+          posted=$(curl -fsS --retry 3 -H 'Content-Type: application/json' \
+            --data @payload.json "$WEBHOOK?wait=true")
+          echo "posted $tag to Discord as message $(jq -r .id <<<"$posted")"
