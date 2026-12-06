@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+use soroban_sdk::token::TokenClient;
 use soroban_sdk::xdr::TrustLineFlags;
 use soroban_sdk::{vec, Address, BytesN, Vec};
 
@@ -459,7 +460,11 @@ fn a_refund_batch_holds_one_to_max_batch_items() {
         contract_error(fixture.client.try_refund(&backing.pid, &too_many)),
         PoolError::BatchSize
     );
+    // The harness records auths on a shadow budget that a full batch, asked
+    // about and paid, runs out of; the host still meters the call itself.
+    fixture.env.cost_estimate().budget().reset_unlimited();
     fixture.client.refund(&backing.pid, &backing.items());
+    assert_eq!(fixture.asked_and_tried(&fixture.usdc.address()), (18, 18));
     assert_eq!(fixture.emitted().events().len(), MAX_BATCH as usize);
     fixture.assert_books();
 }
@@ -498,6 +503,8 @@ fn a_refund_the_backer_cannot_receive_stays_open_for_a_retry() {
 
     fixture.client.refund(&backing.pid, &backing.items());
 
+    // Both backers are asked about; only the one the token accepts is tried.
+    assert_eq!(fixture.asked_and_tried(&fixture.usdc.address()), (2, 1));
     assert_eq!(
         fixture.emitted(),
         [fixture.event(events::Refunded {
@@ -565,6 +572,7 @@ fn a_contract_backer_the_issuer_deauthorized_is_refunded_later() {
 
     fixture.client.refund(&pid, &items);
 
+    assert_eq!(fixture.asked_and_tried(&fixture.usdc.address()), (1, 0));
     let refunded = || {
         fixture
             .client
@@ -588,6 +596,7 @@ fn a_residual_the_owner_cannot_receive_is_held_until_claimed() {
 
     fixture.client.cancel(&backing.pid);
 
+    assert_eq!(fixture.asked_and_tried(&fixture.usdc.address()), (1, 0));
     assert_eq!(
         fixture.emitted(),
         [fixture.event(events::Cancelled {
@@ -635,6 +644,78 @@ fn a_residual_the_owner_cannot_receive_is_held_until_claimed() {
         contract_error(fixture.client.try_claim_residual(&backing.pid)),
         PoolError::WrongState
     );
+}
+
+#[test]
+fn a_contract_owner_the_issuer_deauthorized_has_its_residual_held_without_a_transfer() {
+    let fixture = Fixture::unpaused();
+    let usdc = fixture.usdc.address();
+    fixture.accept_fees();
+    let owner = fixture.deployed_contract();
+    fixture.mint(&owner, 1_025);
+    let pid = fixture.create(&owner, &fixture.terms());
+    fixture.fund(&pid, &owner, 1_000);
+    fixture.deauthorize(&owner);
+
+    fixture.client.cancel(&pid);
+
+    assert_eq!(fixture.asked_and_tried(&usdc), (1, 0));
+    assert_eq!(
+        fixture.emitted(),
+        [fixture.event(events::Cancelled {
+            pid: pid.clone(),
+            reason: CancelReason::Owner,
+            refundable: 0,
+            residual: 1_000,
+            residual_paid: 0,
+        })]
+    );
+    assert_eq!(fixture.client.get_pool(&pid).unwrap().residual_held, 1_000);
+    assert_eq!(fixture.balance(&fixture.pool), 1_000);
+    fixture.assert_books();
+    fixture.reauthorize(&owner);
+    fixture.client.claim_residual(&pid);
+    assert_eq!(fixture.balance(&owner), 1_000);
+    fixture.assert_books();
+}
+
+// XLM has no authorization flags, so the token says yes to every receiver,
+// and the fee, the residual and each refund are tried and paid.
+#[test]
+fn the_native_asset_is_asked_too_and_pays_every_receiver() {
+    let fixture = Fixture::unpaused();
+    let xlm = fixture.native.clone();
+    let token = TokenClient::new(&fixture.env, &xlm);
+    let owner = fixture.native_holder(2_000);
+    let backer = fixture.native_holder(1_000);
+    let wallet = fixture.deployed_contract();
+    token.transfer(&backer, &wallet, &500);
+    let terms = PoolTerms {
+        token: xlm.clone(),
+        ..fixture.terms()
+    };
+    let pid = fixture.client.create_pool(&owner, &fixture.hash(), &terms);
+    let mut items = Vec::new(&fixture.env);
+    for (from, amount) in [(&owner, 1_000), (&backer, 400), (&wallet, 200)] {
+        let contribution = fixture.hash();
+        fixture.client.fund(&pid, &contribution, from, &amount);
+        assert_eq!(fixture.asked_and_tried(&xlm), (1, 1));
+        if *from != owner {
+            items.push_back(refund_item(from, &contribution));
+        }
+    }
+    assert_eq!(token.balance(&fixture.fee_account), 25 + 10 + 5);
+
+    fixture.client.cancel(&pid);
+    assert_eq!(fixture.asked_and_tried(&xlm), (1, 1));
+    fixture.client.refund(&pid, &items);
+    assert_eq!(fixture.asked_and_tried(&xlm), (2, 2));
+
+    assert_eq!(token.balance(&owner), 2_000 - 25);
+    assert_eq!(token.balance(&backer), 1_000 - 500 - 10);
+    assert_eq!(token.balance(&wallet), 500 - 5);
+    assert_eq!(token.balance(&fixture.pool), 0);
+    assert_eq!(fixture.client.get_pool(&pid).unwrap().residual_held, 0);
 }
 
 #[test]

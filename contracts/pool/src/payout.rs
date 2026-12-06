@@ -2,7 +2,6 @@
 use soroban_sdk::{BytesN, Env};
 
 use crate::access;
-use crate::address;
 use crate::errors::PoolError;
 use crate::events;
 use crate::fees;
@@ -35,13 +34,7 @@ pub(crate) fn pay(
     storage::set_award(env, pid, award, record);
     storage::set_pool(env, pid, pool);
     fees::charge(env, &pool.token, fee)?;
-    // A transfer the token refuses after debiting the pool is rolled back, and
-    // simulation then under-counts the write bytes, so a transaction built from
-    // it fails on chain. The token is asked first; try_send still holds what
-    // the question can't see, such as a trustline at its limit.
-    if address::has_authorized_balance(env, &pool.token, &record.recipient.address())
-        && transfer::try_send(env, &pool.token, &record.recipient, net)
-    {
+    if transfer::try_send_if_authorized(env, &pool.token, &record.recipient, net) {
         return Ok(Payout { fee, paid: net });
     }
     // A payee that cannot receive must never fail a batch or block a release;

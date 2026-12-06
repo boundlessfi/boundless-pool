@@ -46,7 +46,7 @@ pub(crate) fn charge(env: &Env, token: &Address, fee: i128) -> Result<(), PoolEr
     }
     let fee_account = storage::fee_account(env).ok_or(PoolError::NotInitialized)?;
     // A fee account that cannot receive must never fail the payer's call.
-    if !transfer::try_send(env, token, &MuxedAddress::from(fee_account), fee) {
+    if !transfer::try_send_if_authorized(env, token, &MuxedAddress::from(fee_account), fee) {
         let owed = math::add(storage::fee_owed(env, token), fee)?;
         storage::set_fee_owed(env, token, owed);
         events::FeeDeferred {
