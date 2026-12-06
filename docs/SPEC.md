@@ -185,6 +185,7 @@ One enum, `PoolKey`. A variant encodes as `Vec[Symbol(name), args…]`, so its n
 | `TimelockPending` | instance | `TimelockChange { secs: u64, effective_at: u64 }` |
 | `UpgradeProposal` | instance | `UpgradeProposal { wasm_hash: BytesN<32>, version: String, proposed_at: u64, executable_at: u64, expires_at: u64, stop_renewed: bool }`; `stop_renewed` records that this proposal has carried a stop renewal (Q6) |
 | `UpgradesRenounced` | instance | `bool`; written only by `renounce_upgrades` |
+| `Funded` | instance | `bool`; written `true` by the first `fund` from 3.4.0 and never removed. Once it is set, the upgrade calls refuse 1.8.0's Wasm (section 12.5) |
 | `Token(Address)` | instance | `TokenInfo { issuer: Option<Address> }`; `None` only for the native asset |
 | `FeeOwed(Address)` | persistent | `i128`, fees the fee account could not take, per token |
 | `FeeGrant(BytesN<32>)` | persistent | `FeeGrant { fee_bps: u32, expires_at: u64 }`, keyed by `pid` |
@@ -462,7 +463,7 @@ The platform marks a pool live only when its `pool_created` event matches the in
 - Authorizer: `from`.
 - Checks: init, stop, pause, pool, open, live.
 - Preconditions: `from` is not the contract; `amount > 0`; `Contribution(pid, from, contribution)` is absent; in a goal pool, `now < goal_by` (`TooLate`). Pools without a goal take funds at any time while Open.
-- Effects: writes the contribution; adds `amount` to `owner_funded` when `from` is the owner, else to `backer_funded`; transfers `amount + fee` from `from` to the contract (a failure fails the call, `TransferFailed`); then pays the fee out as in section 7.
+- Effects: writes the contribution; adds `amount` to `owner_funded` when `from` is the owner, else to `backer_funded`; sets `Funded` if it isn't set yet; transfers `amount + fee` from `from` to the contract (a failure fails the call, `TransferFailed`); then pays the fee out as in section 7.
 - Events: `funded`, after `fee_deferred` when the fee account can't take the fee.
 
 **`extend_settle_by(by, pid, to)`**
@@ -777,11 +778,11 @@ A role argument that isn't the stored role fails `Unauthorized`; any other breac
 
 These three work before init, on the stored `Admin` and `PRE_INIT_TIMELOCK`, and after it on `TimelockSecs`. They run during a pause and a stop.
 
-**`propose_upgrade(admin, wasm_hash, version)`** [admin]. Not renounced and no proposal pending (`UpgradeNotAllowed`; cancel first, a pending proposal is never overwritten); `version` is not empty (`InvalidArgument`). Writes `UpgradeProposal` with `executable_at = now + timelock in force`, `expires_at = executable_at + UPGRADE_APPLY_WINDOW` and `stop_renewed` false. Event `upgrade_proposed`.
+**`propose_upgrade(admin, wasm_hash, version)`** [admin]. Not renounced and no proposal pending (`UpgradeNotAllowed`; cancel first, a pending proposal is never overwritten); `wasm_hash` is not 1.8.0's once `Funded` is set (`UpgradeNotAllowed`, section 12.5); `version` is not empty (`InvalidArgument`). Writes `UpgradeProposal` with `executable_at = now + timelock in force`, `expires_at = executable_at + UPGRADE_APPLY_WINDOW` and `stop_renewed` false. Event `upgrade_proposed`.
 
 **`cancel_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`). Removes it. Event `upgrade_cancelled`.
 
-**`apply_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`); `executable_at <= now < expires_at` (`TooEarly`, `TooLate`). Removes the proposal, ends any stop, emits `upgrade_completed`, then calls `env.deployer().update_current_contract(ContractExecutable::Wasm(wasm_hash))`, which takes effect when the invocation ends. Only a Wasm hash is accepted, never an externally managed executable.
+**`apply_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`); its `wasm_hash` is not 1.8.0's once `Funded` is set (`UpgradeNotAllowed`), so a rollback proposed before the first `fund` can't be applied after it; `executable_at <= now < expires_at` (`TooEarly`, `TooLate`). Removes the proposal, ends any stop, emits `upgrade_completed`, then calls `env.deployer().update_current_contract(ContractExecutable::Wasm(wasm_hash))`, which takes effect when the invocation ends. Only a Wasm hash is accepted, never an externally managed executable.
 
 **`renounce_upgrades(admin)`** [admin]. Entries are paused (`WrongState`); not renounced already and no proposal pending (`UpgradeNotAllowed`). Writes `UpgradesRenounced`; from then on `propose_upgrade` and `unpause` fail. Exits stay open. The platform verifies off chain that liabilities are zero before calling it (question Q12).
 
@@ -927,7 +928,7 @@ For a pool, its liability is what the contract owes on its behalf: while Open, `
 19. Every payout of an award emits exactly one payout event with `to` and `to_muxed_id`.
 20. Pool v1 writes no 1.8.0 or 2.1.0 key except `Admin`, reads none except `Admin` and the presence of `Version`, and emits none of 1.8.0's topics.
 21. Pool v1 calls no contract other than registered tokens, and the Stellar Asset Contract being registered, for its `name()`.
-22. An upgrade installs only a Wasm hash, only through the admin, only from `executable_at` to `expires_at`; propose and apply work before init; nothing can be proposed after renounce.
+22. An upgrade installs only a Wasm hash, only through the admin, only from `executable_at` to `expires_at`; propose and apply work before init; nothing can be proposed after renounce; and 1.8.0's Wasm is neither proposed nor applied once `Funded` is set.
 23. No payout, fee, refund or owner residual tries a transfer to a receiver whose base address the token says can't hold it (`authorized` is not `Ok(true)`): the payout's net amount is held, the fee owed, the refund left open and the residual held instead. Only a refusal `authorized` can't report, a limit on the receiving balance, reaches a failed transfer.
 24. A `withdraw` never leaves `unallocated` below `backer_funded`: it takes only money the owner funded and nobody was awarded, so a cancel right after it refunds every open backer contribution in full.
 25. No `withdraw` lands while a settlement is pending, so the money a settlement was proposed against leaves the pool during its notice only as award payouts.
@@ -963,7 +964,7 @@ Pool v1 can't read or pay 1.8.0 obligations, so before the upgrade is proposed, 
 
 ### 12.5 Rollback
 
-After apply and before the first `fund` at the address, the admin may propose 1.8.0's Wasm hash through pool v1's own `propose_upgrade`. 1.8.0 comes back paused with its keys intact and reads every event, because pool v1 wrote no 1.8.0 key except `Admin`, which has the same type. After the first `fund`, there is no rollback; fixes go forward, because 1.8.0 can't see pool v1's entries. The contract doesn't enforce this: pool v1 will apply 1.8.0's hash after a `fund` too, and the replay (R12) shows the money then sits where 1.8.0 can't reach it. A rolled-back 1.8.0 still reports `Version` "3.3.0", so clients identify the code by its Wasm hash, never by `version()`. A later upgrade forward lands on pool v1 as it was left, initialized and with its configuration, so it needs no second `init_from_events_v1` and would refuse one.
+After apply and before the first `fund` at the address, the admin may propose 1.8.0's Wasm hash through pool v1's own `propose_upgrade`. 1.8.0 comes back paused with its keys intact and reads every event, because pool v1 wrote no 1.8.0 key except `Admin`, which has the same type. After the first `fund`, there is no rollback; fixes go forward, because 1.8.0 can't see pool v1's entries and the pools' money would sit where neither version pays it out. The contract enforces this from 3.4.0: the first `fund` sets `Funded`, and from then `propose_upgrade` and `apply_upgrade` refuse 1.8.0's Wasm hash, `acf70ca019f75ee6bc60f7806254dfb3508fd5a76634c708977e6030870dc654`, a compiled constant (`UpgradeNotAllowed`, replay R12). Testnet holds the same 1.8.0 Wasm, so the `testnet` build refuses the same hash. An instance funded before 3.4.0, such as the testnet pool, has no `Funded` until its next `fund`; until then the rule rests on the admin, as it did before. A rolled-back 1.8.0 still reports `Version` "3.3.0", so clients identify the code by its Wasm hash, never by `version()`. A later upgrade forward lands on pool v1 as it was left, initialized and with its configuration, so it needs no second `init_from_events_v1` and would refuse one.
 
 ### 12.6 Clients across the boundary
 
@@ -1005,7 +1006,7 @@ A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the 
 | 22 | `TransferFailed` | a transfer the call needs failed: `fund` could not collect, or `withdraw`, `withdraw_contribution`, `claim`, `claim_residual` or `sweep_fees` could not pay |
 | 23 | `SettlementNotAllowed` | the ground does not hold, an action is not allowed for it or follows a `Cancel`, or an `Award` action's id is not reserved or is taken |
 | 24 | `SettlementPending` | the call is barred while a settlement is pending, as `withdraw` and `decline_settlement_request` are, or one is already pending |
-| 25 | `UpgradeNotAllowed` | no proposal, one already pending, renounced, or unpause after renounce |
+| 25 | `UpgradeNotAllowed` | no proposal, one already pending, renounced, unpause after renounce, or 1.8.0's Wasm once a pool was funded |
 | 26 | `LimitExceeded` | an extension or stop cap |
 
 ## 14. Questions and decisions
@@ -1078,6 +1079,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 41. A `testnet` build carries `contractmeta` `network` = `testnet`, and a second `bldopt` entry names the feature, `--features=testnet`: SEP-58 reads each `bldopt` entry as one flag, so the flags can't share an entry. Before, both builds had the same meta, `bldopt` `--locked` included, so a SEP-58 verifier rebuilding a testnet Wasm got the mainnet one and a mismatch, and a testnet Wasm, whose timelocks are 0, could pass for a release unless someone compared its hash. The mainnet build gets no `network` key and keeps its one `bldopt`: its meta, and its hash, stay as they were, so the absence of the key is what marks it. The testnet entries are set by `cfg` on the feature, so the mainnet build can't carry them.
 42. Refunds, the owner residual and fees ask the token's `authorized` about their receiver before the transfer, as payouts do (item 32, Q18). Before, a refused one was tried, and the token debited the pool before the host rolled it back, so the pool's balance entry sat in the footprint as written; with nothing else in the transaction writing it, a transaction built from simulation failed on chain. One helper makes every transfer that must not fail its call, so a new path can't leave the question out. Asking costs one call to the token per transfer and emits nothing, and XLM, which has no authorization flags, always says yes. The calls that fail with their transfer still don't ask (item 32).
 43. Award ids whose first byte is `0xFF` are reserved for settlements. A settlement's actions, with their award ids, are published with their hash at proposal, and execution skips an `Award` whose id exists, so the owner's payouts during the notice can't fail it (section 8.5). Before, an owner could also create an award under an id the settlement named, and that `Award` was skipped, so the payee the Resolver chose got nothing from it. Now `award` refuses those ids (`InvalidArgument`), and a settlement proposed from 3.4.0 must award under them and is refused one that is taken (`SettlementNotAllowed`), which leaves the skip to a repeated id within one settlement. The proposal records that it follows the rule in a new key, `SettlementAwardIds`, so `Settlement` keeps its shape and a settlement proposed before 3.4.0 executes with its ordinary ids as proposed. One byte leaves each side at least 248 bits of id; the platform sets it on a settlement's award ids and regenerates an ordinary id that starts with it.
+44. The first `fund` sets an instance flag, `Funded`, and from then the upgrade calls refuse 1.8.0's Wasm hash. Before, the rule that there is no rollback after the first fund rested on the admin (section 12.5), and the replay showed that pool v1 applied the rollback and left the money where 1.8.0 can't see it. The flag is one new key, written once, rather than a count of pools, since the contract keeps no counters (section 1); later funds read it and write nothing. The hash is a compiled constant, checked against the replay's 1.8.0 fixture, not configuration an admin could change. Only 1.8.0's hash is refused, the one Wasm this address ran before pool v1.
 
 ## 16. Appendix: 1.8.0 key names and event topics
 

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
-use soroban_sdk::Address;
+use soroban_sdk::{Address, BytesN};
 
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::{DAY, MAX_TIMELOCK, MIN_TIMELOCK, UPGRADE_APPLY_WINDOW, VERSION};
+use crate::limits::{
+    DAY, EVENTS_V1_8_0_WASM_HASH, MAX_TIMELOCK, MIN_TIMELOCK, UPGRADE_APPLY_WINDOW, VERSION,
+};
+use crate::storage::PoolKey;
 use crate::testutils::fixtures::{contract_error, Fixture, START, SUCCESSOR_VERSION};
 use crate::types::{TimelockChange, UpgradeProposal};
 
@@ -62,6 +65,90 @@ fn proposal_refusals() {
     fixture.propose_successor();
     assert_eq!(
         propose(&fixture.admin, SUCCESSOR_VERSION),
+        PoolError::UpgradeNotAllowed
+    );
+}
+
+fn funded(fixture: &Fixture) -> Option<bool> {
+    fixture.env.as_contract(&fixture.pool, || {
+        fixture.env.storage().instance().get(&PoolKey::Funded)
+    })
+}
+
+// 1.8.0 can't see pool v1's entries, so once a pool holds money the code
+// can't go back to it.
+#[test]
+fn events_1_8_0_is_refused_once_a_pool_is_funded() {
+    let fixture = Fixture::unpaused();
+    let events = BytesN::from_array(&fixture.env, &EVENTS_V1_8_0_WASM_HASH);
+    let label = fixture.text("1.8.0");
+    let propose = || {
+        contract_error(
+            fixture
+                .client
+                .try_propose_upgrade(&fixture.admin, &events, &label),
+        )
+    };
+    fixture
+        .client
+        .propose_upgrade(&fixture.admin, &events, &label);
+    assert_eq!(funded(&fixture), None);
+
+    let owner = fixture.holder(2_050);
+    let pid = fixture.create(&owner, &fixture.terms());
+    fixture.fund(&pid, &owner, 1_000);
+    assert_eq!(funded(&fixture), Some(true));
+    fixture.set_time(START + MIN_TIMELOCK);
+    assert_eq!(
+        contract_error(fixture.client.try_apply_upgrade(&fixture.admin)),
+        PoolError::UpgradeNotAllowed
+    );
+    assert_eq!(fixture.client.upgrade_proposal().unwrap().wasm_hash, events);
+    fixture.client.cancel_upgrade(&fixture.admin);
+    assert_eq!(propose(), PoolError::UpgradeNotAllowed);
+    assert_eq!(fixture.client.upgrade_proposal(), None);
+
+    // Every other Wasm still goes forward.
+    let mut near = EVENTS_V1_8_0_WASM_HASH;
+    near[31] ^= 1;
+    fixture.client.propose_upgrade(
+        &fixture.admin,
+        &BytesN::from_array(&fixture.env, &near),
+        &label,
+    );
+    fixture.client.cancel_upgrade(&fixture.admin);
+    fixture.propose_successor();
+}
+
+// The flag is written once, so later funds don't rewrite the instance; an
+// instance funded before it existed gets it on its next fund.
+#[test]
+fn the_first_fund_marks_the_instance_funded_once() {
+    let fixture = Fixture::unpaused();
+    fixture.accept_fees();
+    let owner = fixture.holder(4_100);
+    let pid = fixture.create(&owner, &fixture.terms());
+    let written = || fixture.env.cost_estimate().resources().write_entries;
+
+    fixture.fund(&pid, &owner, 1_000);
+    let first = written();
+    fixture.fund(&pid, &owner, 1_000);
+    assert_eq!(written(), first - 1);
+    assert_eq!(funded(&fixture), Some(true));
+
+    fixture.env.as_contract(&fixture.pool, || {
+        fixture.env.storage().instance().remove(&PoolKey::Funded);
+    });
+    let events = BytesN::from_array(&fixture.env, &EVENTS_V1_8_0_WASM_HASH);
+    fixture
+        .client
+        .propose_upgrade(&fixture.admin, &events, &fixture.text("1.8.0"));
+    fixture.fund(&pid, &owner, 1_000);
+    assert_eq!(written(), first);
+    assert_eq!(funded(&fixture), Some(true));
+    fixture.set_time(START + MIN_TIMELOCK);
+    assert_eq!(
+        contract_error(fixture.client.try_apply_upgrade(&fixture.admin)),
         PoolError::UpgradeNotAllowed
     );
 }

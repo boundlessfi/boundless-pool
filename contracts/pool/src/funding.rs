@@ -52,6 +52,10 @@ pub(crate) fn fund(
         },
     );
     storage::set_pool(env, &pid, &pool);
+    // Once a pool holds money, the code can't go back to 1.8.0.
+    if !storage::funded(env) {
+        storage::set_funded(env);
+    }
     transfer::receive(env, &pool.token, &from, paid_in)?;
     fees::charge(env, &pool.token, fee)?;
     events::Funded {

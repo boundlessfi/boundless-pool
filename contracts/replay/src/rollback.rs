@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: MIT
+use boundless_pool::errors::PoolError;
+use boundless_pool::limits::EVENTS_V1_8_0_WASM_HASH;
 use boundless_pool::testutils::fixtures::account;
 use boundless_pool::types::PoolTerms;
-use soroban_sdk::{Executable, String};
+use soroban_sdk::{Env, Executable, String};
 
+use crate::ceremony::refusal;
+use crate::entries;
+use crate::events_v1_8_0;
 use crate::mainnet::{release_wasm, Replay, POOL_LABEL};
 
 const ROLLBACK_LABEL: &str = "1.8.0";
@@ -61,15 +66,27 @@ fn a_rollback_after_an_admin_change_hands_1_8_0_the_new_admin() {
     assert!(!v1.is_paused());
 }
 
+// The hash pool v1 refuses once a pool is funded is the 1.8.0 Wasm this
+// address runs before the upgrade.
+#[test]
+fn pool_v1_refuses_the_hash_of_the_1_8_0_fixture() {
+    let env = Env::default();
+    let events_code = env.deployer().upload_contract_wasm(events_v1_8_0::WASM);
+    assert_eq!(events_code.to_array(), EVENTS_V1_8_0_WASM_HASH);
+}
+
 #[test]
 #[ignore = "needs the release Wasm; run scripts/replay.sh"]
-fn a_rollback_after_a_fund_leaves_the_money_where_1_8_0_cannot_see_it() {
-    let (replay, _) = Replay::drained();
-    let views = replay.views();
+fn a_rollback_to_1_8_0_is_refused_once_a_pool_is_funded() {
+    let (replay, drained) = Replay::drained();
     let pending = replay.propose_through_events(&release_wasm(), POOL_LABEL);
     replay.apply_through_events(&pending);
     replay.init();
     replay.unpause();
+    let pool = replay.pool();
+    let label = String::from_str(&replay.env, ROLLBACK_LABEL);
+    let code = &replay.events_code;
+    pool.propose_upgrade(&replay.admin, code, &label);
     let usdc = replay.usdc();
     let fixture = replay.fixture();
     let owner = replay.usdc_holder(2_000);
@@ -82,11 +99,31 @@ fn a_rollback_after_a_fund_leaves_the_money_where_1_8_0_cannot_see_it() {
     let held = replay.balance(&usdc);
     assert!(held >= replay.listed_surplus(&usdc) + 1_000);
 
-    replay.upgrade_through_pool(&replay.admin, &replay.events_code, ROLLBACK_LABEL);
+    // The proposal made before the fund can't be applied after it, nor can
+    // 1.8.0 be proposed again.
+    replay.go_to_time(pool.upgrade_proposal().unwrap().executable_at);
+    assert_eq!(
+        refusal(pool.try_apply_upgrade(&replay.admin)),
+        PoolError::UpgradeNotAllowed
+    );
+    pool.cancel_upgrade(&replay.admin);
+    assert_eq!(
+        refusal(pool.try_propose_upgrade(&replay.admin, code, &label)),
+        PoolError::UpgradeNotAllowed
+    );
 
-    // The pool's money stays at the address, and 1.8.0 neither books it nor
-    // knows an event that could pay it out.
+    // Pool v1 stays, with the money where it pays it out, and 1.8.0's entries
+    // as the drain left them.
+    let pool_code = replay
+        .env
+        .deployer()
+        .upload_contract_wasm(release_wasm().as_slice());
+    assert_eq!(
+        replay.events.executable(),
+        Some(Executable::Wasm(pool_code))
+    );
+    assert_eq!(fixture.client.get_pool(&pid).unwrap().owner_funded, 1_000);
     assert_eq!(replay.balance(&usdc), held);
-    assert_eq!(replay.books(&usdc), 0);
-    assert_eq!(replay.views(), views);
+    let after = entries::of(&replay.env, &replay.events);
+    entries::assert_legacy_kept(&drained, &after, &["Version"]);
 }
