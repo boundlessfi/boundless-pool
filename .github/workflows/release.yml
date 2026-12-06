@@ -124,3 +124,14 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-file notes.md \
             boundless_pool.wasm boundless-pool-source.tar SHA256SUMS
+
+  announce:
+    name: Announce
+    needs: release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/announce-release.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      DISCORD_RELEASES_WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
