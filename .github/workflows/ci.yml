@@ -47,5 +47,7 @@ jobs:
         run: cargo clippy --locked --all-targets --features boundless-pool/testnet -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Test, testnet build
+        run: cargo test --locked -p boundless-pool --features testnet
       - name: Build the Wasm
         run: cargo build --locked --release --target wasm32v1-none -p boundless-pool
