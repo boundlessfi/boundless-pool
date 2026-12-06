@@ -21,17 +21,18 @@ use crate::awards;
 use crate::errors::PoolError;
 use crate::governance;
 use crate::limits::{
-    ADMIN_PENDING_WINDOW, BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MIN_TIMELOCK,
-    RESOLVER_CHANGE_DELAY, RESOLVER_SETTLE_EXTENSION_MAX, SETTLEMENT_EXECUTE_WINDOW, STOP_MAX,
-    STOP_RENEWAL_SLACK,
+    ADMIN_PENDING_WINDOW, BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MAX_TIMELOCK,
+    MIN_TIMELOCK, RESOLVER_CHANGE_DELAY, RESOLVER_SETTLE_EXTENSION_MAX, SETTLEMENT_EXECUTE_WINDOW,
+    STOP_MAX, STOP_RENEWAL_SLACK,
 };
 use crate::releases;
 use crate::storage;
 use crate::types::{
     AdminProposal, Award, AwardItem, Contribution, DueItem, EntryKind, EntryState, FeeMode, Ground,
     GuardianPending, Pool, PoolStatus, PoolTerms, RefundItem, ReleaseEntry, ResolverPending,
-    SettlementAction, StopIncident, UpgradeProposal,
+    SettlementAction, StopIncident, TimelockChange, UpgradeProposal,
 };
+use crate::upgrade;
 
 const STEPS: usize = 64;
 const FUNDS: i128 = 1_000_000;
@@ -54,8 +55,8 @@ enum Jump {
     Pool(Index, u8, u64),
     Entry(Target),
     Notice(Index),
-    // To a second before, at or after when a role change or the pending
-    // upgrade can take effect.
+    // To a second before, at or after when a role change, a lowering of the
+    // timelock or the pending upgrade can take effect, or a new stop open.
     Role(Index, u64),
 }
 
@@ -170,6 +171,7 @@ enum Op {
     AcceptAdmin(bool),
     ProposeUpgrade,
     CancelUpgrade,
+    SetTimelock(u64),
     Break(Index),
     Fix(Target),
     SweepFees,
@@ -308,12 +310,14 @@ fn op() -> impl Strategy<Value = Op> {
         3 => rare().prop_map(Op::AcceptAdmin),
         2 => Just(Op::ProposeUpgrade),
         1 => Just(Op::CancelUpgrade),
+        2 => prop::sample::select(vec![MIN_TIMELOCK, 10 * DAY, 14 * DAY, MAX_TIMELOCK, MAX_TIMELOCK + 1])
+            .prop_map(Op::SetTimelock),
         1 => index().prop_map(Op::Break),
         4 => target().prop_map(Op::Fix),
         1 => Just(Op::SweepFees),
         1 => Just(Op::Pause),
         10 => Just(Op::Unpause),
-        1 => (1u64..=72).prop_map(Op::Stop),
+        3 => (1u64..=72).prop_map(Op::Stop),
         2 => (0u64..3).prop_map(Op::Renew),
         10 => Just(Op::LiftStop),
         6 => jump().prop_map(Op::Advance),
@@ -364,6 +368,7 @@ enum Gov {
     ProposeAdmin(Address),
     AcceptAdmin,
     Guardian(GuardianAct),
+    SetTimelock(u64),
 }
 
 #[derive(Clone, PartialEq)]
@@ -408,6 +413,7 @@ struct Governance {
     guardian_pending: Option<GuardianPending>,
     proposal: Option<UpgradeProposal>,
     timelock: u64,
+    timelock_pending: Option<TimelockChange>,
     settings: (Address, Address, u32, bool, bool),
 }
 
@@ -531,7 +537,7 @@ struct Payouts {
 }
 
 impl World {
-    fn new(fixture: Fixture, kinds: &[Kind], guarded: bool) -> World {
+    fn new(fixture: Fixture, kinds: &[Kind], guarded: bool, timelock: u64) -> World {
         // Two payees the issuer can deauthorize also back pools, so a refund
         // can meet a receiver the token refuses.
         let contract = fixture.deployed_contract();
@@ -586,6 +592,11 @@ impl World {
             proposals: Vec::new(),
             cache: RefCell::default(),
         };
+        // Some cases start with the timelock raised, so every delay counted
+        // in timelocks, and the gap between stops, differs from the minimum.
+        if timelock != world.snapshot().gov.timelock {
+            assert_eq!(world.apply(&Op::SetTimelock(timelock)), Some(Ok(())));
+        }
         // A guardian proposed at the start. Most cases begin once it is in
         // force; the rest reach it with the first jump of a timelock or more.
         let guardian = world.guardians[0].clone();
@@ -745,10 +756,14 @@ impl World {
         // agree with the spec's rule (section 4, rule 7).
         assert_eq!(governance::resolver_in_force(env), Some(resolver.clone()));
         assert_eq!(governance::guardian_in_force(env), guardian);
-        let timelock = match storage::timelock_pending(env) {
+        let timelock_pending = storage::timelock_pending(env);
+        let timelock = match &timelock_pending {
             Some(change) if now >= change.effective_at => change.secs,
             _ => storage::timelock_secs(env).unwrap(),
         };
+        // The stop's gap and every delay counted in timelocks read the one in
+        // force through the contract, which must agree (section 8.6).
+        assert_eq!(upgrade::timelock_in_force(env), Ok(timelock));
         Governance {
             admin: storage::admin(env).unwrap(),
             admin_pending: storage::admin_pending(env),
@@ -759,6 +774,7 @@ impl World {
             guardian_pending: guardian_pending.filter(|change| now < change.effective_at),
             proposal: storage::upgrade_proposal(env),
             timelock,
+            timelock_pending: timelock_pending.filter(|change| now < change.effective_at),
             settings: (
                 storage::fee_account(env).unwrap(),
                 storage::fee_authority(env).unwrap(),
@@ -1447,6 +1463,15 @@ impl World {
                     outcome(fixture.client.try_cancel_upgrade(&admin))
                 })
             }
+            // A raise, a lowering, the timelock in force again or one out of
+            // bounds.
+            Op::SetTimelock(secs) => {
+                let admin = self.admin_address();
+                let act = Act::Govern(Gov::SetTimelock(secs));
+                self.run(op, act, Vec::new(), |fixture| {
+                    outcome(fixture.client.try_set_timelock(&admin, &secs))
+                })
+            }
             Op::Break(payee) => {
                 // A payee, which may also back a pool, or a pool's owner.
                 let breakable = self.breakable();
@@ -1663,7 +1688,15 @@ impl World {
                     gov.resolver_pending
                         .as_ref()
                         .map(|change| change.effective_at),
+                    gov.timelock_pending
+                        .as_ref()
+                        .map(|change| change.effective_at),
                     gov.proposal.as_ref().map(|proposal| proposal.executable_at),
+                    // When the gap after the last stop ends.
+                    snapshot
+                        .incident
+                        .as_ref()
+                        .map(|_| snapshot.stopped_until + gov.timelock),
                 ]
                 .into_iter()
                 .flatten()
@@ -1888,9 +1921,11 @@ impl World {
                 );
             }
             if let Some(last) = before.incident.as_ref() {
+                // One timelock in force at the new incident's start, which
+                // a raise lengthens and a lowering shortens once in force.
                 assert!(
                     incident.started_at == last.started_at
-                        || incident.started_at >= before.stopped_until + MIN_TIMELOCK,
+                        || incident.started_at >= before.stopped_until + before.gov.timelock,
                     "invariant 17"
                 );
             }
@@ -1965,6 +2000,25 @@ impl World {
                         && after.admin == proposal.admin,
                     "invariant 17"
                 );
+            }
+            Gov::SetTimelock(secs) => {
+                // A raise is in force at once and drops a lowering; a
+                // lowering waits out the timelock in force.
+                if *secs >= before.timelock {
+                    assert!(
+                        after.timelock == *secs && after.timelock_pending.is_none(),
+                        "invariant 17"
+                    );
+                } else {
+                    let change = TimelockChange {
+                        secs: *secs,
+                        effective_at: now + before.timelock,
+                    };
+                    assert!(
+                        after.timelock == before.timelock && after.timelock_pending == Some(change),
+                        "invariant 17"
+                    );
+                }
             }
             Gov::Guardian(act) => {
                 // Money stays where it was and nothing changes but the one
@@ -2620,9 +2674,10 @@ pub fn check_random_call_sequences(
         prop::collection::vec(kind(), 1..=3),
         prop::collection::vec(op(), STEPS / 2..=STEPS),
         prop::bool::weighted(0.75),
+        prop::sample::select(vec![MIN_TIMELOCK, MIN_TIMELOCK, 14 * DAY]),
     );
-    let outcome = TestRunner::new(config).run(&cases, |(kinds, ops, guarded)| {
-        let mut world = World::new(fixture(), &kinds, guarded);
+    let outcome = TestRunner::new(config).run(&cases, |(kinds, ops, guarded, timelock)| {
+        let mut world = World::new(fixture(), &kinds, guarded, timelock);
         for op in &ops {
             world.apply(op);
         }
