@@ -89,8 +89,9 @@ jobs:
             echo "| amd64 | \`$amd64\` |"
             echo "| arm64 | \`$arm64\` |"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$amd64" != "$arm64" ]; then
-            echo "::warning::the arm64 build differs from the amd64 build; only amd64 is attested"
+          if [ -z "$amd64" ] || [ "$amd64" != "$arm64" ]; then
+            echo "::error::the arm64 build differs from the amd64 build"
+            exit 1
           fi
 
       - name: Attest the Wasm

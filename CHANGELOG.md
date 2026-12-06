@@ -2,6 +2,12 @@
 
 All notable changes to this contract. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Each version is an in-place upgrade at the same address; storage keys are only ever added.
 
+## Unreleased
+
+### Changed
+
+- The release Wasm is the same whether it is built on amd64 or arm64, and a release fails if the two differ. Releases up to 3.3.0 rebuild only with the build script at their own tag.
+
 ## 3.3.0 - 2026-12-05
 
 ### Added
