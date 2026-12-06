@@ -2085,6 +2085,8 @@ impl World {
                     new.settle_by <= new.settle_by_original + RESOLVER_SETTLE_EXTENSION_MAX,
                     "invariant 10"
                 );
+                // Never from the long stop, which stays where it was reached.
+                assert!(before.now < old.long_stop(), "invariant 16");
             }
             assert!(new.goal_by >= old.goal_by, "invariant 10");
             assert!(new.manager_allocated >= old.manager_allocated);

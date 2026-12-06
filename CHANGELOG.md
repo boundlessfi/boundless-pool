@@ -25,6 +25,7 @@ All notable changes to this contract. The format follows [Keep a Changelog](http
 - The guardian can lift a stop only once the admin has renewed it; the admin's first stop of an incident runs its course.
 - In a goal pool, `release` is refused while a settlement is pending.
 - Applying an upgrade first writes a Resolver or guardian change that has taken effect into the `Resolver` or `Guardian` key.
+- `extend_settle_by` is refused, for the owner and the Resolver, from the pool's long stop.
 
 ## 3.3.0 - 2026-12-05
 
