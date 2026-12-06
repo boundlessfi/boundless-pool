@@ -76,6 +76,7 @@ Every id is a `BytesN<32>` chosen by the caller (in practice the platform API), 
 
 - A pool is stored under its key `pid = sha256(xdr(owner) || pool_id)`, where `xdr(owner)` is the XDR of the owner's `ScVal::Address` and `pool_id` is the 32 bytes the owner chose. A stranger who copies a `create_pool` call can only create a pool under their own address, which has a different key. `pool_key(owner, pool_id)` returns it.
 - Awards are scoped by pool, contributions by pool and funder, release entries by pool and award, settlements by pool.
+- Award ids whose first byte is `0xFF` are reserved for settlements: `award` refuses them, and a settlement proposed from 3.4.0 awards only under them (sections 8.3 and 8.5). So an owner can't create, during a notice, the award a settlement names.
 
 Idempotency comes from state: a repeated create returns `AlreadyExists`, and a repeated release fails `expected_released`.
 
@@ -98,6 +99,7 @@ Idempotency comes from state: a repeated create returns `AlreadyExists`, and a r
 | `RESOLVER_SETTLE_EXTENSION_MAX` | 365 days past `settle_by_original`, the cap on the Resolver's `extend_settle_by` |
 | `SETTLE_BY_MAX_AHEAD` | 1,095 days (3 years), the furthest ahead of now `create_pool` takes a `settle_by` |
 | `SETTLEMENT_EXECUTE_WINDOW` | 30 days after a settlement's `executable_at`, the time it has to execute |
+| `SETTLEMENT_AWARD_ID_BYTE` | `0xFF`, the first byte of the award ids reserved for settlements |
 
 `STOP_INCIDENT_MAX` is gone (Q6): a renewal is bounded by the pending proposal instead (section 8.6).
 
@@ -191,10 +193,11 @@ One enum, `PoolKey`. A variant encodes as `Vec[Symbol(name), args…]`, so its n
 | `Contribution(BytesN<32>, Address, BytesN<32>)` | persistent | `Contribution`, keyed by `(pid, from, contribution)` |
 | `Scheduled(BytesN<32>, BytesN<32>, BytesN<32>)` | persistent | `ReleaseEntry`, keyed by `(pid, award, release)` |
 | `Settlement(BytesN<32>, BytesN<32>)` | persistent | `Settlement`, keyed by `(pid, settlement)` |
+| `SettlementAwardIds(BytesN<32>, BytesN<32>)` | persistent | `bool`, keyed by `(pid, settlement)`; written `true` by `propose_settlement` from 3.4.0, so the settlement's `Award` actions take reserved ids (section 8.5). A settlement proposed earlier has none |
 
 There is one more key pool v1 touches but does not own: 1.8.0's instance key `Version`, which `init_from_events_v1` checks for presence with `has()` and never decodes or writes. It is declared in a separate `LegacyKey` enum that the disjointness test allows by name.
 
-Pool v1 never removes `Pool`, `Award`, `Contribution`, `Scheduled` or `Settlement` entries. `AdminPending`, `TimelockPending`, `UpgradeProposal` and `FeeGrant` are removed when used or replaced.
+Pool v1 never removes `Pool`, `Award`, `Contribution`, `Scheduled`, `Settlement` or `SettlementAwardIds` entries. `AdminPending`, `TimelockPending`, `UpgradeProposal` and `FeeGrant` are removed when used or replaced.
 
 ### 5.2 Stored types
 
@@ -362,7 +365,7 @@ The upgrade keeps every 1.8.0 entry in place. Two keys with the same variant nam
 - Every persistent entry an entrypoint writes is extended the same way. Reads extend nothing.
 - There is no temporary storage.
 - Since Protocol 23, an archived entry is restored automatically when a transaction's footprint lists it, so `has()` and `get()` checks, and so id uniqueness, keep working on archived entries. Archival never deletes.
-- The off-chain keeper extends and restores, using ledger counts it derives from observed close times: every Open pool and its live entries until its long stop; awards with `held > 0` with no end; open backer contributions of Cancelled pools until refunded (an owner's contributions stay open for good and need no extension); Pending release entries and Proposed settlements until they end.
+- The off-chain keeper extends and restores, using ledger counts it derives from observed close times: every Open pool and its live entries until its long stop; awards with `held > 0` with no end; open backer contributions of Cancelled pools until refunded (an owner's contributions stay open for good and need no extension); Pending release entries, and Proposed settlements with their `SettlementAwardIds` entry, until they end.
 
 ## 6. Address rules
 
@@ -504,7 +507,7 @@ Rules for `by`: where an entrypoint takes `by`, it is the owner or the pool's ma
 
 - Authorizer: `by`.
 - Checks: init, stop, pause, pool, open, live; batch size.
-- Preconditions, per item: `Award(pid, award)` is absent, including earlier items of the same batch (`AlreadyExists`); `amount > 0` (`InvalidAmount`); the recipient passes the refused list (`RefusedPayee`); `expires_at`, if set, is after now and `pay_now` is false, in a cosign pool `pay_now` is false, and `due` follows the due schedule rules (each `InvalidArgument`); while a settlement is pending, `pay_now` is true. For the batch, once every item has passed: in a goal pool, `goal_met` (`GoalNotMet`); the sum fits `unallocated` (`InsufficientFunds`); by the manager, `manager_allocated + sum <= manager_allowance` (`AllowanceExceeded`).
+- Preconditions, per item: the id's first byte is not `0xFF`, which settlements reserve (`InvalidArgument`); `Award(pid, award)` is absent, including earlier items of the same batch (`AlreadyExists`); `amount > 0` (`InvalidAmount`); the recipient passes the refused list (`RefusedPayee`); `expires_at`, if set, is after now and `pay_now` is false, in a cosign pool `pay_now` is false, and `due` follows the due schedule rules (each `InvalidArgument`); while a settlement is pending, `pay_now` is true. For the batch, once every item has passed: in a goal pool, `goal_met` (`GoalNotMet`); the sum fits `unallocated` (`InsufficientFunds`); by the manager, `manager_allocated + sum <= manager_allowance` (`AllowanceExceeded`).
 - Effects: nothing is written until the whole batch has passed. Adds the sum to `allocated` (and to `manager_allocated` by the manager). Per item: writes the award with `by_manager` set when `by` is the manager; with `pay_now`, runs the payout procedure (section 9) for the whole amount.
 - Events: one `awarded` per item, which is also the payout event when `pay_now`; for an item not paid now, `released`, `fee` and `paid` are 0.
 
@@ -696,16 +699,17 @@ Actions allowed by ground:
 - Authorizer: the Resolver.
 - Checks: init, stop, pause, pool, open; no settlement pending.
 - Preconditions: `Settlement(pid, settlement)` is absent (`AlreadyExists`); the ground holds (`SettlementNotAllowed`). Only the hash is checked here; the actions are checked at execute.
-- Effects: writes it as Proposed with `executable_at = now + windows.settlement_notice`; sets `pending_settlement`.
+- Effects: writes it as Proposed with `executable_at = now + windows.settlement_notice`, and `SettlementAwardIds(pid, settlement)` as `true`; sets `pending_settlement`.
 - Events: `settlement_proposed`.
 
 **`execute_settlement(resolver, pid, settlement, actions: Vec<SettlementAction>)`**
 
 - Authorizer: the Resolver.
 - Checks: init, stop, pause, pool, open; batch size.
-- Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`); `executable_at <= now < expires_at(settlement)` (`TooEarly`, `TooLate`); `sha256(xdr(actions)) == actions_hash`, where `xdr(actions)` is the XDR of the actions as an `ScVal::Vec` (`InvalidArgument`); the ground still holds (`SettlementNotAllowed`); every action is allowed for the ground and none follows a `Cancel` (`SettlementNotAllowed`); every `Award` and `Reduce` amount is above 0 (`InvalidAmount`). A settlement whose actions fail these checks can never execute; the Resolver withdraws it.
+- Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`); `executable_at <= now < expires_at(settlement)` (`TooEarly`, `TooLate`); `sha256(xdr(actions)) == actions_hash`, where `xdr(actions)` is the XDR of the actions as an `ScVal::Vec` (`InvalidArgument`); the ground still holds (`SettlementNotAllowed`); every action is allowed for the ground and none follows a `Cancel` (`SettlementNotAllowed`); when `SettlementAwardIds(pid, settlement)` is set, every `Award` action's id starts with `0xFF` and is no award's (`SettlementNotAllowed`); every `Award` and `Reduce` amount is above 0 (`InvalidAmount`). A settlement whose actions fail these checks can never execute; the Resolver withdraws it.
+- Only a settlement creates an award under a reserved id, and only one settlement is pending on a pool at a time, so an award that exists when the actions are checked, before any applies, existed when the settlement was proposed. A settlement proposed before 3.4.0 has no `SettlementAwardIds` entry and keeps the rule it was proposed under: its `Award` actions may use any id, and one that exists is skipped. It executes, or expires, within `SETTLEMENT_EXECUTE_WINDOW` of the end of its notice like any other.
 - Effects, in order:
-  - `Award`: skipped if the award id exists. Otherwise the amount is capped at `unallocated`, and skipped if that is 0. In a goal pool, not `goal_met` fails the call (`GoalNotMet`). A refused recipient fails the call (`RefusedPayee`), except the manager (section 6). The award is written with an empty due schedule, no expiry and `by_manager` false, adds to `allocated` but not to `manager_allocated`, and is paid at once through the payout procedure, in a cosign pool too, where the Resolver is the cosigner.
+  - `Award`: skipped if the award id exists, which with reserved ids only an earlier action of the same settlement can have made. Otherwise the amount is capped at `unallocated`, and skipped if that is 0. In a goal pool, not `goal_met` fails the call (`GoalNotMet`). A refused recipient fails the call (`RefusedPayee`), except the manager (section 6). The award is written with an empty due schedule, no expiry and `by_manager` false, adds to `allocated` but not to `manager_allocated`, and is paid at once through the payout procedure, in a cosign pool too, where the Resolver is the cosigner.
   - `PayRequest`: skipped unless the entry exists and is still Disputed. A recipient that is the Resolver fails the call (`RefusedPayee`). Otherwise it is paid as `execute` pays it, with a `released` event.
   - `Drop`: skipped unless the entry is Disputed, or Pending and `AwaitingApproval`. Otherwise Voided, its amount leaves `award.scheduled`, and `open_request` is cleared if it named it.
   - `Reduce`: skipped if the award doesn't exist; otherwise capped at `releasable(award)`, and skipped if that is 0.
@@ -908,7 +912,7 @@ For a pool, its liability is what the contract owes on its behalf: while Open, `
 4. `manager_allocated <= manager_allowance`.
 5. In a goal pool, nothing is funded from `goal_by`, and nothing is awarded or raised while the goal is unmet.
 6. Money leaves only to an award's recorded recipient, a recorded funder, the owner, or the fee account.
-7. Each id is created once. A release entry pays at most once, and never before its `not_before` unless the owner approves a request early (`approve_request`).
+7. Each id is created once. A release entry pays at most once, and never before its `not_before` unless the owner approves a request early (`approve_request`). From 3.4.0 `award` creates no award under an id whose first byte is `0xFF`, and a settlement proposed from 3.4.0 creates awards only under such ids, none of which an award had when it was proposed.
 8. For each token, the contract's balance is at least the sum of the liabilities of that token's pools plus `FeeOwed(token)`. The difference is surplus that no entrypoint can move.
 9. A locked pool's money leaves only as award payouts, through a settlement, or by a cancel from the long stop.
 10. `settle_by` and `goal_by` only move forward, and an extension never sets `settle_by` more than `RESOLVER_SETTLE_EXTENSION_MAX` past `settle_by_original`.
@@ -982,7 +986,7 @@ A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the 
 | 3 | `NotUpgradedFromEvents` | 1.8.0's `Version` absent at init |
 | 4 | `Unauthorized` | the role argument is not the stored role, or the path needs an authorizer the call lacks, such as a muxed recipient's request |
 | 5 | `InvalidAmount` | an amount at most 0, or arithmetic overflow |
-| 6 | `InvalidArgument` | a bad date, flag, combination or hash |
+| 6 | `InvalidArgument` | a bad date, flag, combination or hash, or an award id reserved for settlements |
 | 7 | `BatchSize` | 0 items or more than 20 |
 | 8 | `AlreadyExists` | the id is taken |
 | 9 | `NotFound` | no such pool, award, contribution, entry or settlement |
@@ -999,7 +1003,7 @@ A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the 
 | 20 | `FeeNotAllowed` | `fee_bps` is above `MAX_FEE_BPS`, or below the default without a live grant at that value |
 | 21 | `StaleState` | `expected_released` differs |
 | 22 | `TransferFailed` | a transfer the call needs failed: `fund` could not collect, or `withdraw`, `withdraw_contribution`, `claim`, `claim_residual` or `sweep_fees` could not pay |
-| 23 | `SettlementNotAllowed` | the ground does not hold, or an action is not allowed for it or follows a `Cancel` |
+| 23 | `SettlementNotAllowed` | the ground does not hold, an action is not allowed for it or follows a `Cancel`, or an `Award` action's id is not reserved or is taken |
 | 24 | `SettlementPending` | the call is barred while a settlement is pending, as `withdraw` and `decline_settlement_request` are, or one is already pending |
 | 25 | `UpgradeNotAllowed` | no proposal, one already pending, renounced, or unpause after renounce |
 | 26 | `LimitExceeded` | an extension or stop cap |
@@ -1073,6 +1077,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 40. Registration checks the issuer the admin passes against the SAC's `name()`, rather than trusting it (Q15). The registered issuer decides three checks: no pool owner may be it, the fee account may not be it at registration, and every pool in the token copies it at create and refuses it as a payee, since a SAC transfer to the issuer burns the money while `try_transfer` still returns Ok (section 6, rule 3). A wrong issuer would leave the real one open to an award whose payout is burned, and a live pool keeps its copy for good (item 18). The host builds a SAC's name from its asset, so the name is the authority on the issuer. It is read only after `executable()` shows a SAC, so the only code a registration runs is the host's token code (invariant 21). The address check for the native SAC stays as it was.
 41. A `testnet` build carries `contractmeta` `network` = `testnet`, and a second `bldopt` entry names the feature, `--features=testnet`: SEP-58 reads each `bldopt` entry as one flag, so the flags can't share an entry. Before, both builds had the same meta, `bldopt` `--locked` included, so a SEP-58 verifier rebuilding a testnet Wasm got the mainnet one and a mismatch, and a testnet Wasm, whose timelocks are 0, could pass for a release unless someone compared its hash. The mainnet build gets no `network` key and keeps its one `bldopt`: its meta, and its hash, stay as they were, so the absence of the key is what marks it. The testnet entries are set by `cfg` on the feature, so the mainnet build can't carry them.
 42. Refunds, the owner residual and fees ask the token's `authorized` about their receiver before the transfer, as payouts do (item 32, Q18). Before, a refused one was tried, and the token debited the pool before the host rolled it back, so the pool's balance entry sat in the footprint as written; with nothing else in the transaction writing it, a transaction built from simulation failed on chain. One helper makes every transfer that must not fail its call, so a new path can't leave the question out. Asking costs one call to the token per transfer and emits nothing, and XLM, which has no authorization flags, always says yes. The calls that fail with their transfer still don't ask (item 32).
+43. Award ids whose first byte is `0xFF` are reserved for settlements. A settlement's actions, with their award ids, are published with their hash at proposal, and execution skips an `Award` whose id exists, so the owner's payouts during the notice can't fail it (section 8.5). Before, an owner could also create an award under an id the settlement named, and that `Award` was skipped, so the payee the Resolver chose got nothing from it. Now `award` refuses those ids (`InvalidArgument`), and a settlement proposed from 3.4.0 must award under them and is refused one that is taken (`SettlementNotAllowed`), which leaves the skip to a repeated id within one settlement. The proposal records that it follows the rule in a new key, `SettlementAwardIds`, so `Settlement` keeps its shape and a settlement proposed before 3.4.0 executes with its ordinary ids as proposed. One byte leaves each side at least 248 bits of id; the platform sets it on a settlement's award ids and regenerates an ordinary id that starts with it.
 
 ## 16. Appendix: 1.8.0 key names and event topics
 

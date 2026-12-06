@@ -4,6 +4,7 @@ use soroban_sdk::{Address, BytesN, Vec};
 use crate::errors::PoolError;
 use crate::events;
 use crate::limits::{DAY, MAX_BATCH, SETTLEMENT_EXECUTE_WINDOW, STOP_MAX};
+use crate::storage::PoolKey;
 use crate::testutils::fixtures::{
     contract_error, missing_account, muxed, plain, trustline, Fixture, MUX_ID, SETTLE_BY, START,
 };
@@ -786,7 +787,7 @@ fn execution_checks_the_actions_hash() {
     let program = Program::unlocked();
     let fixture = &program.fixture;
     let winner = fixture.holder(0);
-    let award = fixture.hash();
+    let award = fixture.settlement_award_id();
     let pay = |amount: i128| SettlementAction::Award(award.clone(), plain(&winner), amount);
     fixture.set_time(GRACE_END);
     let (settlement, actions) =
@@ -821,7 +822,7 @@ fn an_owner_paying_out_during_the_notice_cannot_block_a_settlement() {
     let fixture = &program.fixture;
     fixture.set_time(GRACE_END);
     let winners: std::vec::Vec<Address> = (0..4).map(|_| fixture.holder(0)).collect();
-    let awards: std::vec::Vec<BytesN<32>> = (0..4).map(|_| fixture.hash()).collect();
+    let awards: std::vec::Vec<BytesN<32>> = (0..4).map(|_| fixture.settlement_award_id()).collect();
     let pay = |index: usize, amount: i128| {
         SettlementAction::Award(awards[index].clone(), plain(&winners[index]), amount)
     };
@@ -835,10 +836,21 @@ fn an_owner_paying_out_during_the_notice_cannot_block_a_settlement() {
             SettlementAction::Cancel,
         ],
     );
-    program.award([AwardItem {
+    // The ids a settlement names are reserved, so the owner can't take one
+    // first and have the settlement skip it.
+    let squatted = fixture.batch([AwardItem {
         award: awards[0].clone(),
         ..fixture.paid_item(&fixture.holder(0), 1)
     }]);
+    assert_eq!(
+        contract_error(
+            fixture
+                .client
+                .try_award(&program.owner, &program.pid, &squatted)
+        ),
+        PoolError::InvalidArgument
+    );
+    program.award([fixture.paid_item(&fixture.holder(0), 1)]);
     for _ in 0..7 {
         fixture.advance(DAY);
         program.award([fixture.paid_item(&fixture.holder(0), 1)]);
@@ -846,14 +858,14 @@ fn an_owner_paying_out_during_the_notice_cannot_block_a_settlement() {
     fixture.assert_books();
 
     program.execute(&settlement, &actions);
+    fixture.track_award(&program.pid, &awards[0]);
     fixture.track_award(&program.pid, &awards[1]);
-    fixture.track_award(&program.pid, &awards[2]);
 
     assert_eq!(
         fixture.emitted(),
         [
-            fixture.event(awarded(&program, &awards[1], &winners[1], 600)),
-            fixture.event(awarded(&program, &awards[2], &winners[2], 392)),
+            fixture.event(awarded(&program, &awards[0], &winners[0], 400)),
+            fixture.event(awarded(&program, &awards[1], &winners[1], 592)),
             fixture.event(cancelled(&program, 0, 0, 0)),
             fixture.event(executed(&program, &settlement, 3, 2)),
         ]
@@ -863,10 +875,109 @@ fn an_owner_paying_out_during_the_notice_cannot_block_a_settlement() {
             .iter()
             .map(|winner| fixture.balance(winner))
             .collect::<std::vec::Vec<_>>(),
-        [0, 600, 392, 0]
+        [400, 592, 0, 0]
     );
+    assert_eq!(fixture.client.get_award(&program.pid, &awards[2]), None);
     assert_eq!(fixture.client.get_award(&program.pid, &awards[3]), None);
     assert_eq!(fixture.balance(&fixture.pool), 0);
+    fixture.assert_books();
+}
+
+fn id_from(first: u8, rest: u8) -> [u8; 32] {
+    let mut id = [rest; 32];
+    id[0] = first;
+    id
+}
+
+#[test]
+fn a_settlement_awards_only_under_reserved_ids_no_award_has() {
+    let program = Program::unlocked();
+    let fixture = &program.fixture;
+    let id = |first: u8, rest: u8| BytesN::from_array(&fixture.env, &id_from(first, rest));
+    let to = |amount: i128, id: BytesN<32>| {
+        SettlementAction::Award(id, plain(&fixture.holder(0)), amount)
+    };
+    let ordinary = id(0xFE, 0xFF);
+    fixture.set_time(GRACE_END);
+    assert_eq!(
+        program.refused_at_execute(&Ground::Overdue, [to(10, ordinary)]),
+        PoolError::SettlementNotAllowed
+    );
+
+    let (lowest, highest) = (id(0xFF, 0x00), id(0xFF, 0xFF));
+    let (settlement, actions) = program.propose(
+        &Ground::Overdue,
+        [
+            to(100, lowest.clone()),
+            to(200, highest.clone()),
+            to(300, highest.clone()),
+        ],
+    );
+    fixture.advance(NOTICE);
+    program.execute(&settlement, &actions);
+    fixture.track_award(&program.pid, &lowest);
+    fixture.track_award(&program.pid, &highest);
+
+    // A repeated id finds the award its first action made, and is skipped.
+    assert_eq!(
+        fixture.emitted().events().last(),
+        Some(&fixture.event(executed(&program, &settlement, 2, 1)))
+    );
+    let amount = |award: &BytesN<32>| {
+        fixture
+            .client
+            .get_award(&program.pid, award)
+            .unwrap()
+            .amount
+    };
+    assert_eq!((amount(&lowest), amount(&highest)), (100, 200));
+    fixture.assert_books();
+
+    // An id an earlier settlement awarded is taken, so a later one can't name it.
+    assert_eq!(
+        program.refused_at_execute(&Ground::Overdue, [to(10, lowest)]),
+        PoolError::SettlementNotAllowed
+    );
+    fixture.assert_books();
+}
+
+// A settlement proposed before 3.4.0 has no record of the reserved ids, and
+// executes under the rule it was proposed under.
+#[test]
+fn a_settlement_proposed_before_reserved_ids_keeps_its_ordinary_ids() {
+    let program = Program::unlocked();
+    let fixture = &program.fixture;
+    let winners = [fixture.holder(0), fixture.holder(0)];
+    let (squatted, ordinary) = (fixture.award_id(), fixture.award_id());
+    fixture.set_time(GRACE_END);
+    let (settlement, actions) = program.propose(
+        &Ground::Overdue,
+        [
+            SettlementAction::Award(squatted.clone(), plain(&winners[0]), 300),
+            SettlementAction::Award(ordinary.clone(), plain(&winners[1]), 400),
+        ],
+    );
+    let key = PoolKey::SettlementAwardIds(program.pid.clone(), settlement.clone());
+    fixture.env.as_contract(&fixture.pool, || {
+        fixture.env.storage().persistent().remove(&key);
+    });
+    program.award([AwardItem {
+        award: squatted.clone(),
+        ..fixture.paid_item(&fixture.holder(0), 1)
+    }]);
+    fixture.advance(NOTICE);
+
+    program.execute(&settlement, &actions);
+    fixture.track_award(&program.pid, &ordinary);
+
+    assert_eq!(
+        fixture.emitted(),
+        [
+            fixture.event(awarded(&program, &ordinary, &winners[1], 400)),
+            fixture.event(executed(&program, &settlement, 1, 1)),
+        ]
+    );
+    assert_eq!(fixture.balance(&winners[0]), 0);
     fixture.assert_books();
 }
 
@@ -989,14 +1100,14 @@ fn settlement_awards_refuse_role_payees_but_not_the_manager() {
     ];
 
     for (index, recipient) in refused.into_iter().enumerate() {
-        let action = SettlementAction::Award(fixture.hash(), recipient, 100);
+        let action = SettlementAction::Award(fixture.settlement_award_id(), recipient, 100);
         assert_eq!(
             program.refused_at_execute(&Ground::Overdue, [action]),
             PoolError::RefusedPayee,
             "payee {index}"
         );
     }
-    let award = fixture.hash();
+    let award = fixture.settlement_award_id();
     let (settlement, actions) = program.propose(
         &Ground::Overdue,
         [SettlementAction::Award(award.clone(), plain(&manager), 100)],
@@ -1017,7 +1128,11 @@ fn a_settlement_award_needs_a_met_goal() {
     let backer = fixture.holder(3_000);
     let contribution = fixture.fund(&pid, &backer, 3_000);
     fixture.set_time(GRACE_END);
-    let award = SettlementAction::Award(fixture.hash(), plain(&fixture.holder(0)), 100);
+    let award = SettlementAction::Award(
+        fixture.settlement_award_id(),
+        plain(&fixture.holder(0)),
+        100,
+    );
     let actions = fixture.actions([award]);
     let settlement = fixture.propose_settlement(&pid, &Ground::Overdue, &actions);
     fixture.advance(NOTICE);
@@ -1062,7 +1177,7 @@ fn settlement_awards_reach_any_payee_the_rules_allow() {
     let newcomer = fixture.account();
     let exchange = fixture.holder(0);
     let vault = fixture.deployed_contract();
-    let awards: std::vec::Vec<BytesN<32>> = (0..3).map(|_| fixture.hash()).collect();
+    let awards: std::vec::Vec<BytesN<32>> = (0..3).map(|_| fixture.settlement_award_id()).collect();
     fixture.set_time(GRACE_END);
     let (settlement, actions) = program.propose(
         &Ground::Overdue,
@@ -1193,7 +1308,7 @@ fn the_owner_cannot_withdraw_during_the_notice_and_backers_stay_whole() {
     let cofunder = fixture.holder(1_025);
     let contribution = fixture.fund(&program.pid, &cofunder, 1_000);
     let builder = fixture.holder(0);
-    let award = fixture.hash();
+    let award = fixture.settlement_award_id();
     fixture.set_time(GRACE_END);
     let (settlement, actions) = program.propose(
         &Ground::Overdue,
@@ -1618,7 +1733,7 @@ fn the_disputed_ground_allows_only_its_own_entry() {
 
     for actions in [
         [SettlementAction::Award(
-            fixture.hash(),
+            fixture.settlement_award_id(),
             plain(&fixture.holder(0)),
             10,
         )],
@@ -1829,7 +1944,7 @@ fn cancel_comes_last_and_amounts_are_positive() {
         program.refused_at_execute(
             &Ground::Overdue,
             [SettlementAction::Award(
-                fixture.hash(),
+                fixture.settlement_award_id(),
                 plain(&fixture.holder(0)),
                 0
             )]
@@ -1892,7 +2007,7 @@ fn a_resolver_named_after_its_award_is_paid_but_never_awarded() {
     );
     fixture.set_time(GRACE_END);
     let actions = fixture.actions([SettlementAction::Award(
-        fixture.hash(),
+        fixture.settlement_award_id(),
         plain(&colleague),
         100,
     )]);

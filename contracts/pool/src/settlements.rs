@@ -78,6 +78,7 @@ pub(crate) fn propose(
         state: SettlementState::Proposed,
     };
     storage::set_settlement(env, &pid, &settlement, &record);
+    storage::set_settlement_award_ids_reserved(env, &pid, &settlement);
     pool.pending_settlement = Some(settlement.clone());
     storage::set_pool(env, &pid, &pool);
     events::SettlementProposed {
@@ -117,7 +118,8 @@ pub(crate) fn execute(
         return Err(PoolError::InvalidArgument);
     }
     require_ground(env, &pid, &pool, &record.ground)?;
-    check_actions(&record.ground, &actions)?;
+    let reserved_ids = storage::settlement_award_ids_reserved(env, &pid, &settlement);
+    check_actions(env, &pid, &record.ground, &actions, reserved_ids)?;
 
     record.state = SettlementState::Executed;
     storage::set_settlement(env, &pid, &settlement, &record);
@@ -221,7 +223,22 @@ fn require_ground(
     Ok(())
 }
 
-fn check_actions(ground: &Ground, actions: &Vec<SettlementAction>) -> Result<(), PoolError> {
+// A settlement proposed from 3.4.0 awards only under reserved ids that no
+// award has. Only a settlement creates one, and one is pending on a pool at a
+// time, so an award that exists now, before any action applies, existed when
+// the settlement was proposed. One proposed earlier keeps the rule it was
+// proposed under: any id, skipped at execution if it exists.
+fn check_actions(
+    env: &Env,
+    pid: &BytesN<32>,
+    ground: &Ground,
+    actions: &Vec<SettlementAction>,
+    reserved_ids: bool,
+) -> Result<(), PoolError> {
+    let fresh_id = |award: &BytesN<32>| {
+        !reserved_ids
+            || (awards::is_settlement_award_id(award) && !storage::award_exists(env, pid, award))
+    };
     let mut cancelled = false;
     for action in actions.iter() {
         let allowed = !cancelled
@@ -237,6 +254,7 @@ fn check_actions(ground: &Ground, actions: &Vec<SettlementAction>) -> Result<(),
                 (Ground::Disputed(disputed, _), SettlementAction::Reduce(award, _)) => {
                     award == disputed
                 }
+                (_, SettlementAction::Award(award, ..)) => fresh_id(award),
                 _ => true,
             };
         if !allowed {
@@ -319,6 +337,8 @@ fn award_now(
     recipient: MuxedAddress,
     amount: i128,
 ) -> Result<bool, PoolError> {
+    // Best effort: with reserved ids only an earlier action of this settlement,
+    // or a settlement proposed before 3.4.0, finds its id taken.
     if storage::award_exists(env, pid, &award) {
         return Ok(false);
     }

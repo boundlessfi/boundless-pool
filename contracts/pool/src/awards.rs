@@ -5,7 +5,7 @@ use crate::access;
 use crate::address::{self, PayeeContext};
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::MAX_DUE_ITEMS;
+use crate::limits::{MAX_DUE_ITEMS, SETTLEMENT_AWARD_ID_BYTE};
 use crate::math;
 use crate::payout::{self, Payout};
 use crate::storage;
@@ -28,6 +28,9 @@ pub(crate) fn award(
     let mut ids = Vec::new(env);
     let mut total = 0;
     for item in items.iter() {
+        if is_settlement_award_id(&item.award) {
+            return Err(PoolError::InvalidArgument);
+        }
         if ids.contains(&item.award) || storage::award_exists(env, &pid, &item.award) {
             return Err(PoolError::AlreadyExists);
         }
@@ -176,6 +179,12 @@ pub(crate) fn expire(env: &Env, pid: BytesN<32>, award: BytesN<32>) -> Result<()
     .publish(env);
     storage::extend_instance(env);
     Ok(())
+}
+
+// Settlements award under ids whose first byte is reserved for them, so an
+// owner can never create, ahead of a settlement, the award it names.
+pub(crate) fn is_settlement_award_id(award: &BytesN<32>) -> bool {
+    award.get(0) == Some(SETTLEMENT_AWARD_ID_BYTE)
 }
 
 pub(crate) fn payee_context(

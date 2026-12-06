@@ -301,7 +301,7 @@ fn settled(
 fn settled_awards(count: u32, recipient: fn(&Fixture) -> MuxedAddress) -> u32 {
     let (fixture, terms, pid, _) = funded_prize_pool();
     let actions = (0..count)
-        .map(|_| SettlementAction::Award(fixture.hash(), recipient(&fixture), 50))
+        .map(|_| SettlementAction::Award(fixture.settlement_award_id(), recipient(&fixture), 50))
         .collect();
     settled(&fixture, &terms, &pid, actions)
 }

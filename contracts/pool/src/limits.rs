@@ -27,6 +27,8 @@ pub const LONG_STOP_BOUNDS: RangeInclusive<u64> = 365 * DAY..=730 * DAY;
 pub const RESOLVER_SETTLE_EXTENSION_MAX: u64 = 365 * DAY;
 pub const SETTLE_BY_MAX_AHEAD: u64 = 1_095 * DAY;
 pub const SETTLEMENT_EXECUTE_WINDOW: u64 = 30 * DAY;
+// The first byte of the award ids settlements use, which `award` refuses.
+pub const SETTLEMENT_AWARD_ID_BYTE: u8 = 0xFF;
 
 pub const STOP_MAX: u64 = 72 * HOUR;
 pub const STOP_RENEWAL_SLACK: u64 = 24 * HOUR;
