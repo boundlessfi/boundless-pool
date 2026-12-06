@@ -26,6 +26,7 @@ pub const OWNER_SETTLE_EXTENSION_BOUNDS: RangeInclusive<u64> = 0..=90 * DAY;
 pub const LONG_STOP_BOUNDS: RangeInclusive<u64> = 365 * DAY..=730 * DAY;
 pub const RESOLVER_SETTLE_EXTENSION_MAX: u64 = 365 * DAY;
 pub const SETTLE_BY_MAX_AHEAD: u64 = 1_095 * DAY;
+pub const SETTLEMENT_EXECUTE_WINDOW: u64 = 30 * DAY;
 
 pub const STOP_MAX: u64 = 72 * HOUR;
 pub const STOP_RENEWAL_SLACK: u64 = 24 * HOUR;

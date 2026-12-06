@@ -97,6 +97,7 @@ Idempotency comes from state: a repeated create returns `AlreadyExists`, and a r
 | `FEE_GRANT_MAX` | 30 days |
 | `RESOLVER_SETTLE_EXTENSION_MAX` | 365 days past `settle_by_original`, the cap on the Resolver's `extend_settle_by` |
 | `SETTLE_BY_MAX_AHEAD` | 1,095 days (3 years), the furthest ahead of now `create_pool` takes a `settle_by` |
+| `SETTLEMENT_EXECUTE_WINDOW` | 30 days after a settlement's `executable_at`, the time it has to execute |
 
 `STOP_INCIDENT_MAX` is gone (Q6): a renewal is bounded by the pending proposal instead (section 8.6).
 
@@ -133,6 +134,10 @@ For an award `a`:
 - `due_now(a)`: the sum of the items of `a.due` with `due_at <= now`, or `a.amount` when `a.due` is empty
 - `requestable(a) = max(0, due_now(a) - a.released - a.scheduled)`, which is at most `releasable(a)` (Q4)
 
+For a settlement `s`:
+
+- `expires_at(s) = s.executable_at + SETTLEMENT_EXECUTE_WINDOW`, computed from the stored `executable_at`, so it holds for a settlement proposed under an earlier version too
+
 ## 4. Roles and authorization
 
 | Role | Stored in | Set by | Can do |
@@ -145,7 +150,7 @@ For an award `a`:
 | Manager | `Pool.manager` | owner | `award`, `raise`, `release` and `schedule`, only on awards a manager created, and only up to `manager_allowance` |
 | Funder | `Contribution` key | `fund` | `withdraw_contribution` after a goal extension |
 | Recipient | `Award.recipient` | owner, manager or settlement | `request_payment` |
-| Anyone | | | `execute`, `expire`, `claim`, `refund`, `claim_residual`, `sweep_fees`, `cancel` on a missed goal or from the long stop, and voiding stuck entries from the long stop |
+| Anyone | | | `execute`, `expire`, `claim`, `refund`, `claim_residual`, `sweep_fees`, `cancel` on a missed goal or from the long stop, voiding stuck entries from the long stop, and `expire_settlement` once a settlement's window has passed |
 
 Rules:
 
@@ -648,7 +653,7 @@ From 3.2.1 `withdraw` waits for a pending settlement (invariant 25). A settlemen
 
 ### 8.5 Settlement
 
-A settlement is the Resolver acting on a pool under rules the owner agreed to at create. It is proposed with a hash of its actions, published off chain with that hash, and executable after the pool's `settlement_notice` (7 days by default, never less). The owner keeps the power to pay during the notice, and execution skips or caps whatever the owner paid.
+A settlement is the Resolver acting on a pool under rules the owner agreed to at create. It is proposed with a hash of its actions, published off chain with that hash, and executable after the pool's `settlement_notice` (7 days by default, never less) until `SETTLEMENT_EXECUTE_WINDOW` after that, when anyone may expire it. The owner keeps the power to pay during the notice, and execution skips or caps whatever the owner paid.
 
 Grounds, checked at propose and again at execute:
 
@@ -696,7 +701,7 @@ Actions allowed by ground:
 
 - Authorizer: the Resolver.
 - Checks: init, stop, pause, pool, open; batch size.
-- Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`); `now >= executable_at` (`TooEarly`); `sha256(xdr(actions)) == actions_hash`, where `xdr(actions)` is the XDR of the actions as an `ScVal::Vec` (`InvalidArgument`); the ground still holds (`SettlementNotAllowed`); every action is allowed for the ground and none follows a `Cancel` (`SettlementNotAllowed`); every `Award` and `Reduce` amount is above 0 (`InvalidAmount`). A settlement whose actions fail these checks can never execute; the Resolver withdraws it.
+- Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`); `executable_at <= now < expires_at(settlement)` (`TooEarly`, `TooLate`); `sha256(xdr(actions)) == actions_hash`, where `xdr(actions)` is the XDR of the actions as an `ScVal::Vec` (`InvalidArgument`); the ground still holds (`SettlementNotAllowed`); every action is allowed for the ground and none follows a `Cancel` (`SettlementNotAllowed`); every `Award` and `Reduce` amount is above 0 (`InvalidAmount`). A settlement whose actions fail these checks can never execute; the Resolver withdraws it.
 - Effects, in order:
   - `Award`: skipped if the award id exists. Otherwise the amount is capped at `unallocated`, and skipped if that is 0. In a goal pool, not `goal_met` fails the call (`GoalNotMet`). A refused recipient fails the call (`RefusedPayee`), except the manager (section 6). The award is written with an empty due schedule, no expiry and `by_manager` false, adds to `allocated` but not to `manager_allocated`, and is paid at once through the payout procedure, in a cosign pool too, where the Resolver is the cosigner.
   - `PayRequest`: skipped unless the entry exists and is still Disputed. A recipient that is the Resolver fails the call (`RefusedPayee`). Otherwise it is paid as `execute` pays it, with a `released` event.
@@ -715,6 +720,14 @@ Capping and skipping means an owner who pays one unit during each notice period 
 - Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`).
 - Effects: state Withdrawn; clears `pending_settlement` if it names this settlement. A cancel clears `pending_settlement` but leaves the settlement Proposed, so the Resolver withdraws it on a Cancelled pool too.
 - Events: `settlement_withdrawn`.
+
+**`expire_settlement(pid, settlement)`**
+
+- Authorizer: none.
+- Checks: init, pool. Allowed during a pause and a stop, and on a Cancelled pool.
+- Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`); `now >= expires_at(settlement)` (`TooEarly`).
+- Effects: as `withdraw_settlement`: state Withdrawn, and clears `pending_settlement` if it names this settlement. No money moves.
+- Events: `settlement_expired`.
 
 ### 8.6 Configuration
 
@@ -780,7 +793,7 @@ The pause blocks only new money in and new allocations. The stop blocks everythi
 | `propose_settlement`, `execute_settlement` | blocked | blocked |
 | `release`, `approve_release`, `approve_request`, `execute`, `request_payment`, `reduce`, `expire`, `claim` | open | blocked |
 | `withdraw`, `withdraw_contribution`, `cancel`, `refund`, `claim_residual`, `sweep_fees`, `extend_goal_by`, `extend_settle_by` by the Resolver | open | blocked |
-| `dispute`, `cancel_scheduled`, `set_manager`, `extend_settle_by` by the owner, `request_settlement`, `decline_settlement_request`, `withdraw_settlement` | open | open |
+| `dispute`, `cancel_scheduled`, `set_manager`, `extend_settle_by` by the owner, `request_settlement`, `decline_settlement_request`, `withdraw_settlement`, `expire_settlement` | open | open |
 | configuration and upgrade entrypoints, reads | open | open |
 
 A settlement is Boundless acting on a pool, not a user leaving it, so the pause and the stop both block its proposal and execution; the owner's ask, the Resolver's decline of it and the Resolver's withdrawal change no balance and stay open.
@@ -848,6 +861,7 @@ The events don't repeat what the caller chose and the reads return: an award's d
 | `settlement_proposed` | `pid: BytesN<32>` | map | `settlement: BytesN<32>`, `ground: Ground`, `actions_hash: BytesN<32>`, `executable_at: u64` | `propose_settlement` |
 | `settlement_executed` | `pid: BytesN<32>` | map | `settlement: BytesN<32>`, `applied: u32`, `skipped: u32` | `execute_settlement` |
 | `settlement_withdrawn` | `pid: BytesN<32>` | map | `settlement: BytesN<32>` | `withdraw_settlement` |
+| `settlement_expired` | `pid: BytesN<32>` | map | `settlement: BytesN<32>` | `expire_settlement` |
 | `initialized` | none | map | `version: String`, `admin: Address`, `fee_account: Address`, `default_fee_bps: u32`, `fee_authority: Address`, `resolver: Address`, `timelock_secs: u64` | `init_from_events_v1`, the constructor |
 | `admin_proposed` | none | map | `admin: Address`, `expires_at: u64` | `propose_admin` |
 | `admin_changed` | none | map | `admin: Address` | `accept_admin` |
@@ -896,7 +910,7 @@ For a pool, its liability is what the contract owes on its behalf: while Open, `
 11. No award is created or raised for a payee on the refused list (section 6) at that moment.
 12. Held payments never expire: no cancel, long stop or settlement reduces `held`; only `claim` pays it, to the recorded recipient.
 13. A pool's `fee_bps` and `fee_mode` never change after create, `fee_bps <= 1,000`, and every fee is the floor of the amount times `fee_bps` over 10,000.
-14. The admin never moves pool money, edits an award or changes a live pool's fee. The Resolver moves pool money only by `approve_release` to the recorded recipient, or by a settlement at least its pool's `settlement_notice` (7 days or more) after it was proposed. Its `decline_settlement_request` moves no money and changes nothing but the pool's `settlement_requested`. It is never made a payee: `award`, `raise` and a settlement `Award` refuse the Resolver of that moment (invariant 11). It can never approve or settle a payment to itself: `approve_release` and a settlement `PayRequest` refuse an award whose recipient is the Resolver of that moment. An award made before its recipient became the Resolver keeps paying that recipient by every other path (section 15, item 29).
+14. The admin never moves pool money, edits an award or changes a live pool's fee. The Resolver moves pool money only by `approve_release` to the recorded recipient, or by a settlement executed from its pool's `settlement_notice` (7 days or more) after it was proposed and before `SETTLEMENT_EXECUTE_WINDOW` after that. Its `decline_settlement_request` moves no money and changes nothing but the pool's `settlement_requested`. It is never made a payee: `award`, `raise` and a settlement `Award` refuse the Resolver of that moment (invariant 11). It can never approve or settle a payment to itself: `approve_release` and a settlement `PayRequest` refuse an award whose recipient is the Resolver of that moment. An award made before its recipient became the Resolver keeps paying that recipient by every other path (section 15, item 29).
 15. Refunds of a Cancelled pool pay each backer `floor(amount * refundable / backer_funded)` once, where `refundable = min(unallocated, backer_funded)` at cancel, so no backer gets back more than it put in, and they sum to at most `refundable`. Backers are covered before any owner residual.
 16. From `long_stop`, anyone with no role signature can bring a pool to Cancelled and refund its backers: every award can expire, every Disputed or `AwaitingApproval` entry can be voided, every other Pending entry is executable (a request at most `MAX_REVIEW` after the long stop, since none is made from it), and `cancel` needs no auth.
 17. The pause never blocks an exit. A stop never runs past `STOP_MAX` from its start unless it is renewed once, while an upgrade is pending, to at most that proposal's `executable_at + STOP_RENEWAL_SLACK`; each proposal carries at most one renewal. A new incident starts at least one timelock in force after the last one ended.
@@ -1049,6 +1063,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 35. `withdraw` is refused while a settlement is pending (`SettlementPending`, the check `raise` and `schedule` use), rather than letting a settlement's `Award` cap itself at `unallocated - backer_funded`. The owner's money is what the Resolver proposed to pay from; capping the award instead would change what a proposed settlement pays after its hash was published, and an owner with no backers could still empty the pool under it. Paying awards at once stays open during the notice, as before. A locked pool still fails `WrongState` first, since only a locked pool can carry a requested settlement.
 36. The Resolver's `extend_settle_by` is capped at `RESOLVER_SETTLE_EXTENSION_MAX`, 365 days past `settle_by_original`, and refused during a stop. Without a cap one Resolver call could set `settle_by` to the largest `u64`, which puts the long stop out of reach and takes away the wind-down invariant 16 gives funders when no role acts. With it, the long stop of a pool is at most 365 days plus its `long_stop` window (730 days at most) after `settle_by_original`. A stop blocks the exits, so an extension during one would move the long stop while funders can't act; the Resolver waits until the stop ends. The owner's path is unchanged and stays open during a pause and a stop, so an owner can still end an overdue ground during a notice (TEST-PLAN S10). The cap only refuses new extensions: a `settle_by` the Resolver set under an earlier version stays.
 37. `create_pool` refuses a `settle_by` more than `SETTLE_BY_MAX_AHEAD`, 3 years, ahead (`InvalidArgument`). Every deadline of a pool counts from `settle_by`, so without a bound an owner could create a pool whose long stop saturates at the largest `u64` and never comes. With item 36, a new pool's latest long stop is 2,190 days after its creation, and no sum of its times saturates. A later version can change the bound for new pools only, as with the window bounds (Q5).
+38. A settlement executes only within `SETTLEMENT_EXECUTE_WINDOW`, 30 days after its notice ends, and from then anyone can mark it Withdrawn with `expire_settlement`. A Proposed settlement holds its pool's `SettlementPending` refusals (`raise`, `schedule`, an `award` not paid at once, `withdraw`, a decline, a second proposal), so without the window the Resolver could leave a proposal in place, by choice or by losing its key, and block those calls until the long stop, then execute months later against a pool the owner had since changed. The window is computed from the stored `executable_at`, so `Settlement` keeps its shape, and a settlement proposed under an earlier version has the same window: one whose window has passed when this version is applied can't execute, and anyone may expire it at once. A pause or a stop doesn't lengthen the window; a settlement it outlasts is proposed again, with a new notice. `expire_settlement` needs no signature and moves no money, so like `withdraw_settlement` it runs during a pause and a stop and on a Cancelled pool, where a cancel left its settlement Proposed.
 
 ## 16. Appendix: 1.8.0 key names and event topics
 

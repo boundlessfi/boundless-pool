@@ -3,7 +3,7 @@ use soroban_sdk::{Address, BytesN, Vec};
 
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::{DAY, MAX_BATCH, STOP_MAX};
+use crate::limits::{DAY, MAX_BATCH, SETTLEMENT_EXECUTE_WINDOW, STOP_MAX};
 use crate::testutils::fixtures::{
     contract_error, missing_account, muxed, plain, trustline, Fixture, MUX_ID, SETTLE_BY, START,
 };
@@ -141,6 +141,20 @@ impl Program {
         self.fixture
             .client
             .withdraw_settlement(&self.fixture.resolver, &self.pid, settlement);
+    }
+
+    fn expire_unsigned(&self, settlement: &BytesN<32>) {
+        self.fixture.env.set_auths(&[]);
+        self.fixture.client.expire_settlement(&self.pid, settlement);
+        self.fixture.env.mock_all_auths();
+    }
+
+    fn expire_refusal(&self, settlement: &BytesN<32>) -> PoolError {
+        contract_error(
+            self.fixture
+                .client
+                .try_expire_settlement(&self.pid, settlement),
+        )
     }
 
     fn refused_at_execute(
@@ -621,6 +635,149 @@ fn a_settlement_executes_from_the_end_of_its_notice() {
 
     assert_eq!(fixture.balance(&program.owner) - owner_before, 1_000);
     assert_eq!(program.pool().status, PoolStatus::Cancelled);
+    fixture.assert_books();
+}
+
+#[test]
+fn a_settlement_executes_until_the_end_of_its_window() {
+    let expires_at = GRACE_END + NOTICE + SETTLEMENT_EXECUTE_WINDOW;
+    assert_eq!(SETTLEMENT_EXECUTE_WINDOW, 30 * DAY);
+    let late = Program::unlocked();
+    late.fixture.set_time(GRACE_END);
+    let (settlement, actions) = late.propose(&Ground::Overdue, [SettlementAction::Cancel]);
+    assert_eq!(late.settlement(&settlement).expires_at(), expires_at);
+    late.fixture.set_time(expires_at);
+
+    assert_eq!(
+        late.execute_refusal(&settlement, &actions),
+        PoolError::TooLate
+    );
+    assert_eq!(
+        late.settlement(&settlement).state,
+        SettlementState::Proposed
+    );
+    assert_eq!(late.pool().pending_settlement, Some(settlement));
+
+    let program = Program::unlocked();
+    let fixture = &program.fixture;
+    fixture.set_time(GRACE_END);
+    let (settlement, actions) = program.propose(&Ground::Overdue, [SettlementAction::Cancel]);
+    fixture.set_time(expires_at - 1);
+    program.execute(&settlement, &actions);
+    assert_eq!(
+        program.settlement(&settlement).state,
+        SettlementState::Executed
+    );
+    assert_eq!(program.pool().status, PoolStatus::Cancelled);
+    fixture.assert_books();
+}
+
+#[test]
+fn anyone_expires_a_settlement_after_its_window() {
+    let program = Program::unlocked();
+    let fixture = &program.fixture;
+    let item = fixture.item(&fixture.holder(0), 300);
+    program.award([item.clone()]);
+    fixture.set_time(GRACE_END);
+    let (settlement, actions) = program.propose(&Ground::Overdue, [SettlementAction::Cancel]);
+    let expires_at = program.settlement(&settlement).expires_at();
+    fixture.set_time(expires_at - 1);
+    assert_eq!(program.expire_refusal(&settlement), PoolError::TooEarly);
+    fixture.set_time(expires_at);
+
+    program.expire_unsigned(&settlement);
+
+    assert_eq!(
+        fixture.emitted(),
+        [fixture.event(events::SettlementExpired {
+            pid: program.pid.clone(),
+            settlement: settlement.clone(),
+        })]
+    );
+    assert_eq!(
+        program.settlement(&settlement).state,
+        SettlementState::Withdrawn
+    );
+    assert_eq!(program.pool().pending_settlement, None);
+    assert_eq!(
+        program.execute_refusal(&settlement, &actions),
+        PoolError::WrongState
+    );
+    assert_eq!(program.expire_refusal(&settlement), PoolError::WrongState);
+    fixture
+        .client
+        .raise(&program.owner, &program.pid, &item.award, &100);
+    let (next, _) = program.propose(&Ground::Overdue, [SettlementAction::Cancel]);
+    assert_eq!(program.pool().pending_settlement, Some(next));
+    fixture.assert_books();
+}
+
+#[test]
+fn expire_settlement_runs_during_a_pause_and_a_stop_and_on_a_cancelled_pool() {
+    let program = Program::unlocked();
+    let fixture = &program.fixture;
+    fixture.set_time(GRACE_END);
+    let (settlement, _) = program.propose(&Ground::Overdue, [SettlementAction::Cancel]);
+    fixture.set_time(program.settlement(&settlement).expires_at());
+    fixture.client.pause_entries(&fixture.admin);
+    fixture
+        .client
+        .stop(&fixture.admin, &(fixture.now() + STOP_MAX));
+
+    program.expire_unsigned(&settlement);
+
+    assert_eq!(program.pool().pending_settlement, None);
+    fixture.client.lift_stop(&fixture.admin);
+    fixture.client.unpause(&fixture.admin);
+
+    let cancelled = Program::unlocked();
+    let fixture = &cancelled.fixture;
+    fixture.set_time(GRACE_END);
+    let (settlement, _) = cancelled.propose(&Ground::Overdue, [SettlementAction::Cancel]);
+    fixture.client.cancel(&cancelled.pid);
+    let pool = cancelled.pool();
+    fixture.set_time(cancelled.settlement(&settlement).expires_at());
+
+    cancelled.expire_unsigned(&settlement);
+
+    assert_eq!(
+        cancelled.settlement(&settlement).state,
+        SettlementState::Withdrawn
+    );
+    assert_eq!(cancelled.pool(), pool);
+    fixture.assert_books();
+}
+
+#[test]
+fn expire_settlement_refusals() {
+    let program = Program::unlocked();
+    let fixture = &program.fixture;
+    fixture.set_time(GRACE_END);
+    let (executed, actions) = program.propose(
+        &Ground::Overdue,
+        [SettlementAction::Reduce(fixture.hash(), 1)],
+    );
+    fixture.advance(NOTICE);
+    program.execute(&executed, &actions);
+    let (withdrawn, _) = program.propose(&Ground::Overdue, [SettlementAction::Cancel]);
+    program.withdraw(&withdrawn);
+    fixture.set_time(program.settlement(&withdrawn).expires_at());
+
+    assert_eq!(program.expire_refusal(&executed), PoolError::WrongState);
+    assert_eq!(program.expire_refusal(&withdrawn), PoolError::WrongState);
+    assert_eq!(program.expire_refusal(&fixture.hash()), PoolError::NotFound);
+    assert_eq!(
+        contract_error(
+            fixture
+                .client
+                .try_expire_settlement(&fixture.hash(), &withdrawn)
+        ),
+        PoolError::NotFound
+    );
+    assert_eq!(
+        program.settlement(&executed).state,
+        SettlementState::Executed
+    );
     fixture.assert_books();
 }
 

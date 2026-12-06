@@ -398,6 +398,14 @@ impl PoolContract {
         settlements::withdraw(&env, resolver, pid, settlement)
     }
 
+    pub fn expire_settlement(
+        env: Env,
+        pid: BytesN<32>,
+        settlement: BytesN<32>,
+    ) -> Result<(), PoolError> {
+        settlements::expire(&env, pid, settlement)
+    }
+
     #[cfg(feature = "upgrade-test")]
     pub fn mark_upgraded(env: Env, admin: Address) -> Result<(), PoolError> {
         upgrade_test::mark_upgraded(&env, admin)

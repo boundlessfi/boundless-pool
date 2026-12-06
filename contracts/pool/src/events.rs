@@ -366,3 +366,10 @@ pub struct SettlementWithdrawn {
     pub pid: BytesN<32>,
     pub settlement: BytesN<32>,
 }
+
+#[contractevent]
+pub struct SettlementExpired {
+    #[topic]
+    pub pid: BytesN<32>,
+    pub settlement: BytesN<32>,
+}

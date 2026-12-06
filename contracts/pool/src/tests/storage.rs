@@ -90,6 +90,7 @@ pub(super) fn pool_event_specs() -> Vec<Vec<u8>> {
         events::SettlementProposed::spec_xdr().to_vec(),
         events::SettlementExecuted::spec_xdr().to_vec(),
         events::SettlementWithdrawn::spec_xdr().to_vec(),
+        events::SettlementExpired::spec_xdr().to_vec(),
     ]
 }
 

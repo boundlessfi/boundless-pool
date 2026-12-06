@@ -20,7 +20,7 @@ use super::fixtures::{missing_account, muxed, plain, trustline, Fixture, DEFAULT
 use crate::errors::PoolError;
 use crate::limits::{
     BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MIN_TIMELOCK, RESOLVER_SETTLE_EXTENSION_MAX,
-    STOP_MAX,
+    SETTLEMENT_EXECUTE_WINDOW, STOP_MAX,
 };
 use crate::releases;
 use crate::storage;
@@ -154,6 +154,7 @@ enum Op {
     },
     ExecuteSettlement(Index),
     WithdrawSettlement(Index),
+    ExpireSettlement(Index),
     SetResolver(Option<Target>),
     Break(Index),
     Fix(Target),
@@ -268,6 +269,7 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(pool, ground, actions)| Op::ProposeSettlement { pool, ground, actions }),
         4 => index().prop_map(Op::ExecuteSettlement),
         1 => index().prop_map(Op::WithdrawSettlement),
+        1 => index().prop_map(Op::ExpireSettlement),
         2 => prop::option::of(target()).prop_map(Op::SetResolver),
         1 => index().prop_map(Op::Break),
         4 => target().prop_map(Op::Fix),
@@ -325,6 +327,7 @@ enum Act {
     ApproveRelease(usize),
     Settle(usize),
     Decline(usize),
+    Expire(usize),
     Other,
 }
 
@@ -1186,6 +1189,14 @@ impl World {
                     outcome(fixture.client.try_withdraw_settlement(&resolver, &pid, &id))
                 })
             }
+            Op::ExpireSettlement(proposal) => {
+                let index = pick(&self.proposals, &proposal)?;
+                let proposal = &self.proposals[index];
+                let (pid, id) = (self.pools[proposal.pool].pid.clone(), proposal.id.clone());
+                self.run(op, Act::Expire(index), Vec::new(), |fixture| {
+                    outcome(fixture.client.try_expire_settlement(&pid, &id))
+                })
+            }
             Op::SetResolver(award) => {
                 let resolver = match award {
                     Some(award) => {
@@ -1649,6 +1660,34 @@ impl World {
                         && before.contributions == after.contributions
                         && before.balance == after.balance,
                     "invariant 14"
+                );
+            }
+            Act::Settle(proposal) => {
+                let executable_at = self.proposals[*proposal].proposed_at + NOTICE;
+                assert!(
+                    after.now >= executable_at
+                        && after.now < executable_at + SETTLEMENT_EXECUTE_WINDOW,
+                    "invariant 14"
+                );
+            }
+            Act::Expire(proposal) => {
+                let Proposal { pool, id, .. } = &self.proposals[*proposal];
+                let executable_at = self.proposals[*proposal].proposed_at + NOTICE;
+                assert!(
+                    after.now >= executable_at + SETTLEMENT_EXECUTE_WINDOW,
+                    "an expiry waits out the execution window"
+                );
+                let mut expired = before.pools.clone();
+                if expired[*pool].pending_settlement.as_ref() == Some(id) {
+                    expired[*pool].pending_settlement = None;
+                }
+                assert!(
+                    after.pools == expired
+                        && before.awards == after.awards
+                        && before.entries == after.entries
+                        && before.contributions == after.contributions
+                        && before.balance == after.balance,
+                    "an expiry moves no money and only clears its pending settlement"
                 );
             }
             Act::Allocate(index, recipient, by_manager) => {
