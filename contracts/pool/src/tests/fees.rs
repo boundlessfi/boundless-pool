@@ -181,7 +181,7 @@ fn a_fee_the_fee_account_cannot_take_is_owed_then_swept() {
     fixture.accept_fees();
     fixture.client.sweep_fees(&usdc);
 
-    assert_eq!(fixture.env.auths(), []);
+    assert_eq!(fixture.auths(), []);
     assert_eq!(
         fixture.emitted(),
         [fixture.event(events::FeesSwept {

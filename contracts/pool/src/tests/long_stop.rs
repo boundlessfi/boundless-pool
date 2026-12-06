@@ -144,7 +144,7 @@ fn a_grant_winds_down_from_the_long_stop_with_no_role() {
     fixture.client.refund(&pid, &items);
     trustline(&fixture.env, &newcomer, &fixture.usdc, true);
     fixture.client.claim(&pid, &held_award.award);
-    assert_eq!(fixture.env.auths(), []);
+    assert_eq!(fixture.auths(), []);
     fixture.env.mock_all_auths();
 
     let entry = |item: &AwardItem, release: &BytesN<32>| {

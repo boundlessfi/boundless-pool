@@ -21,6 +21,7 @@ use soroban_sdk::{
     Event, IntoVal, InvokeError, MuxedAddress, String, Symbol, TryFromVal, Val, Vec,
 };
 
+use super::auth::{recorded, AuthCheck};
 use super::books::Books;
 use crate::errors::PoolError;
 use crate::limits::{DAY, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY, SETTLEMENT_AWARD_ID_BYTE};
@@ -85,6 +86,9 @@ pub struct Fixture {
     pub usdc: StellarAssetContract,
     pub native: Address,
     pub books: RefCell<Books>,
+    // Checks the recorded authorization of every pool call (TEST-PLAN
+    // section 2).
+    pub auth: AuthCheck,
 }
 
 impl Fixture {
@@ -137,6 +141,7 @@ impl Fixture {
             .deployed_address();
         Fixture {
             client: PoolContractClient::new(&env, &pool),
+            auth: AuthCheck::install(&env, &pool),
             pool,
             admin: config.admin.clone(),
             resolver: config.resolver.clone(),
@@ -165,6 +170,7 @@ impl Fixture {
             .deploy();
         Fixture {
             client: PoolContractClient::new(&env, &pool),
+            auth: AuthCheck::install(&env, &pool),
             pool,
             admin: account(&env),
             resolver: account(&env),
@@ -479,7 +485,9 @@ impl Fixture {
     }
 
     pub fn store_pool(&self, owner: &Address, pool_id: &BytesN<32>) {
-        let key = PoolKey::Pool(self.client.pool_key(owner, pool_id));
+        let pid = self.client.pool_key(owner, pool_id);
+        self.auth.learn_owner(&pid, owner);
+        let key = PoolKey::Pool(pid);
         let pool = self.pool_record(owner, pool_id);
         self.env.as_contract(&self.pool, || {
             self.env.storage().persistent().set(&key, &pool)
@@ -510,6 +518,12 @@ impl Fixture {
                 .set(&PoolKey::Guardian, &guardian)
         });
         guardian
+    }
+
+    /// The authorizations the host recorded for the last call, which
+    /// `Env::auths` gives when no check is installed.
+    pub fn auths(&self) -> std::vec::Vec<(Address, AuthorizedInvocation)> {
+        recorded(&self.env)
     }
 
     pub fn emitted(&self) -> ContractEvents {
@@ -622,7 +636,7 @@ impl Fixture {
         sub_invocations: std::vec::Vec<AuthorizedInvocation>,
     ) {
         assert_eq!(
-            self.env.auths(),
+            self.auths(),
             std::vec![(
                 signer.clone(),
                 AuthorizedInvocation {

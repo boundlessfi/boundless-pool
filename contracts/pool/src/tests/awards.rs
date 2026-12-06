@@ -978,7 +978,7 @@ fn anyone_expires_an_award_from_its_expires_at() {
     fixture.client.expire(&program.pid, &item.award);
     fixture.env.mock_all_auths();
 
-    assert_eq!(fixture.env.auths(), []);
+    assert_eq!(fixture.auths(), []);
     assert_eq!(
         fixture.emitted(),
         [fixture.event(events::Expired {

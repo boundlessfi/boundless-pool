@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::vec::Vec as StdVec;
 
 use boundless_pool::limits::MIN_TIMELOCK;
+use boundless_pool::testutils::auth::recorded;
 use boundless_pool::testutils::fixtures::{account, open_account, open_trustline};
 use boundless_pool::types::{PoolConfig, TokenRegistration};
 use boundless_pool::PoolContractClient;
@@ -342,7 +343,7 @@ impl Replay {
         let args = args.into_val(&self.env);
         let outcome = call();
         assert_eq!(
-            self.env.auths(),
+            recorded(&self.env),
             std::vec![(
                 signer.clone(),
                 AuthorizedInvocation {

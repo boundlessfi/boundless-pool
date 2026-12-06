@@ -183,7 +183,7 @@ fn the_recipient_requests_and_anyone_executes_after_the_review() {
     fixture.client.execute(&grant.pid, &grant.award, &release);
     fixture.env.mock_all_auths();
 
-    assert_eq!(fixture.env.auths(), []);
+    assert_eq!(fixture.auths(), []);
     assert_eq!(
         fixture.emitted(),
         [fixture.event(events::Executed {

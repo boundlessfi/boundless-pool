@@ -234,7 +234,7 @@ fn a_payee_without_a_trustline_is_held_until_claimed() {
 
     prizes.claim_unsigned(&items[1]);
 
-    assert_eq!(fixture.env.auths(), []);
+    assert_eq!(fixture.auths(), []);
     assert_eq!(
         fixture.emitted(),
         [fixture.event(claimed(&prizes, &items[1], 300))]
