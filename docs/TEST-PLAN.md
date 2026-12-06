@@ -1,6 +1,6 @@
 # boundless-pool v1 test plan
 
-Version 3.3.0, against `SPEC.md` in this folder. Section and invariant numbers refer to the spec.
+Version 3.4.0, against `SPEC.md` in this folder. Section and invariant numbers refer to the spec.
 
 ## 1. Layers
 
@@ -329,7 +329,7 @@ GitHub Actions runs `ci.yml` on every pull request to the `testnet` and `mainnet
 - Limits, measured on testnet on 4 Dec 2026 with the 3.2.1 release Wasm, whose per-transaction limits equal mainnet's: `award` batches of 18 `pay_now` items to G, M, C, W and mixed payees, to G payees with no trustline (held) and unpaid, all sent and landed. The largest used 18.1M instructions (400M allowed), 60 footprint entries (400), 38 written entries (200), 36 classic entries read (200), 14,424 write bytes (132,096), a 15,268-byte transaction (132,096) and 10,728 event bytes (16,384, with M payees and a three-letter asset code; the unit test's worst case is 15,720). Events stay the binding limit, so `MAX_BATCH` 18 holds.
 - Testnet marking, by hand, since the unit suite runs on the mainnet build only: `stellar contract build --locked --package boundless-pool --features testnet`, then `stellar contract info meta` on that Wasm shows `network` `testnet` and the `bldopt` entries `--locked` and `--features=testnet`, each matching SEP-58's `^--[A-Za-z][A-Za-z0-9_-]*(=.+)?$`, and on the mainnet build one `bldopt`, `--locked`, and no `network`. On 6 Dec 2026, with stellar CLI 30.0.1, both read so, and the mainnet Wasm a local `stellar contract build --locked` made before and after the marking was byte for byte the same.
 - `scripts/reproducible-build.sh` builds the Wasm in a pinned image and prints its hash. `reproducible.yml` runs it on amd64 and arm64 for every pull request that changes a build input and fails when the two hashes differ. `.github/workflows/release.yml` does the same for each `v*.*.*` tag, then attests the amd64 Wasm (SEP-55) and publishes it, after its meta check finds the tag's `version`, the repository's `source_repo` and no `network` key. `actionlint` 1.7.12 passes them.
-- Locally before each commit: `ci.yml`'s checks, `stellar contract build --locked`, and `scripts/replay.sh`, which CI doesn't run since it needs the stellar CLI to build the release Wasm and check the fixtures.
+- Locally: `ci.yml`'s checks and `stellar contract build --locked` before each commit, and `scripts/replay.sh` before each release. CI doesn't run the replay, which needs the stellar CLI to build the release Wasm and read the fixtures' meta.
 
 ## 8. Exit criteria
 
@@ -340,10 +340,11 @@ GitHub Actions runs `ci.yml` on every pull request to the `testnet` and `mainnet
 
 ## 9. Coverage
 
-As of 3 Dec 2026:
+As of 6 Dec 2026:
 
-- Scenarios (section 3): 96 of 97 have a test. M7 (a frozen entry) has none. U6 and the upgrade half of B9 run in the replay, on the test V2.
+- Scenarios (section 3): 122 of 124 have a test. M7 (a frozen entry) has none, and A14 (the testnet meta) is checked by hand (section 7). U6 and the upgrade half of B9 run in the replay, on the test V2.
 - Address matrix (section 4): every row has a test.
-- Replay (section 5): all 16 run on the release Wasm, against the stand-ins listed there; R1 also runs in `cargo test`.
+- Replay (section 5): all 16 run on the release Wasm, against the stand-ins listed there; R1 and R12's check of the refused hash also run in `cargo test`.
 - Properties (section 6): invariants 1 to 21 and 23 to 26 are checked after every call, with the gaps listed there; 22 is held by unit tests.
 - Authorization (section 2): every unit test checks the recorded authorization of each pool call the contract accepts, so every scenario with a test does, through all 48 entrypoints that take a signature; a `cargo test` run checks about 13,000 calls, 7,000 of them signed. None is signed: the testnet run with a smart wallet covers signatures (spec Q1).
+- `cargo test` runs 341 unit tests and the replay's 19, of which 17 need the release Wasm and run under `scripts/replay.sh`.
