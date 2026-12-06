@@ -201,6 +201,11 @@ pub(crate) fn payee_context(
         storage::admin(env).ok_or(missing)?,
         storage::fee_authority(env).ok_or(missing)?,
     ];
+    // The address a Resolver change names is refused from set_resolver on,
+    // not only once the change is in force.
+    if let Some(change) = governance::resolver_pending(env) {
+        roles.push_back(change.resolver);
+    }
     if let Some(manager) = manager {
         roles.push_back(manager.clone());
     }

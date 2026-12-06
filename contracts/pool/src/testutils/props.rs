@@ -820,11 +820,20 @@ impl World {
             .unwrap()
     }
 
+    // The Resolver in force and one a pending change names.
+    fn resolvers(&self) -> [Option<Address>; 2] {
+        let gov = self.snapshot().gov;
+        [
+            Some(gov.resolver),
+            gov.resolver_pending.map(|change| change.resolver),
+        ]
+    }
+
     fn refused(&self, pool: &Pool, recipient: &MuxedAddress, manager_refused: bool) -> bool {
         let base = recipient.address();
         let payee = self.payees.iter().find(|payee| payee.to == *recipient);
         payee.is_some_and(|payee| payee.refused)
-            || base == self.resolver()
+            || self.resolvers().contains(&Some(base.clone()))
             || (base == pool.owner && !pool.cosign)
             || (manager_refused && pool.manager.as_ref() == Some(&base))
     }
@@ -1591,11 +1600,14 @@ impl World {
 
     fn recipient(&self, pool: usize, (refused, index): &(bool, Index)) -> MuxedAddress {
         let owner = plain(&self.pools[pool].owner);
-        let resolver = self.resolver();
+        let resolvers = self.resolvers();
         let candidates: Vec<MuxedAddress> = self
             .payees
             .iter()
-            .filter(|payee| (payee.refused || payee.to.address() == resolver) == *refused)
+            .filter(|payee| {
+                let resolver = resolvers.contains(&Some(payee.to.address()));
+                (payee.refused || resolver) == *refused
+            })
             .map(|payee| payee.to.clone())
             .chain(refused.then_some(owner))
             .collect();
