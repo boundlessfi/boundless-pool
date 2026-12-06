@@ -5,8 +5,8 @@ use soroban_sdk::{
 
 use crate::limits::TTL_REFRESH_MARGIN_LEDGERS;
 use crate::types::{
-    AdminProposal, Award, ConfigV1, Contribution, FeeGrant, Pool, ReleaseEntry, Settlement,
-    StopIncident, TimelockChange, TokenInfo, UpgradeProposal,
+    AdminProposal, Award, ConfigV1, Contribution, FeeGrant, GuardianPending, Pool, ReleaseEntry,
+    ResolverPending, Settlement, StopIncident, TimelockChange, TokenInfo, UpgradeProposal,
 };
 
 #[contracttype]
@@ -30,6 +30,13 @@ pub enum PoolKey {
     UpgradesRenounced,
     // Set by the first fund, and never removed.
     Funded,
+    // The earliest time accept_admin takes AdminPending, written with it.
+    AdminPendingFrom,
+    // With Resolver, read only through governance, which takes a pending
+    // change from its effective_at.
+    ResolverPending,
+    Guardian,
+    GuardianPending,
     Token(Address),
     FeeOwed(Address),
     FeeGrant(BytesN<32>),
@@ -126,6 +133,18 @@ pub(crate) fn remove_admin_pending(env: &Env) {
     remove_instance(env, &PoolKey::AdminPending);
 }
 
+pub(crate) fn admin_pending_from(env: &Env) -> Option<u64> {
+    get_instance(env, &PoolKey::AdminPendingFrom)
+}
+
+pub(crate) fn set_admin_pending_from(env: &Env, from: u64) {
+    set_instance(env, &PoolKey::AdminPendingFrom, &from);
+}
+
+pub(crate) fn remove_admin_pending_from(env: &Env) {
+    remove_instance(env, &PoolKey::AdminPendingFrom);
+}
+
 pub(crate) fn fee_account(env: &Env) -> Option<Address> {
     get_instance(env, &PoolKey::PoolFeeAccount)
 }
@@ -156,6 +175,38 @@ pub(crate) fn resolver(env: &Env) -> Option<Address> {
 
 pub(crate) fn set_resolver(env: &Env, resolver: &Address) {
     set_instance(env, &PoolKey::Resolver, resolver);
+}
+
+pub(crate) fn resolver_pending(env: &Env) -> Option<ResolverPending> {
+    get_instance(env, &PoolKey::ResolverPending)
+}
+
+pub(crate) fn set_resolver_pending(env: &Env, change: &ResolverPending) {
+    set_instance(env, &PoolKey::ResolverPending, change);
+}
+
+pub(crate) fn remove_resolver_pending(env: &Env) {
+    remove_instance(env, &PoolKey::ResolverPending);
+}
+
+pub(crate) fn guardian(env: &Env) -> Option<Address> {
+    get_instance(env, &PoolKey::Guardian)
+}
+
+pub(crate) fn set_guardian(env: &Env, guardian: &Address) {
+    set_instance(env, &PoolKey::Guardian, guardian);
+}
+
+pub(crate) fn guardian_pending(env: &Env) -> Option<GuardianPending> {
+    get_instance(env, &PoolKey::GuardianPending)
+}
+
+pub(crate) fn set_guardian_pending(env: &Env, change: &GuardianPending) {
+    set_instance(env, &PoolKey::GuardianPending, change);
+}
+
+pub(crate) fn remove_guardian_pending(env: &Env) {
+    remove_instance(env, &PoolKey::GuardianPending);
 }
 
 pub(crate) fn entries_paused(env: &Env) -> bool {

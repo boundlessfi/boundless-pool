@@ -23,7 +23,7 @@ use soroban_sdk::{
 
 use super::books::Books;
 use crate::errors::PoolError;
-use crate::limits::{DAY, MIN_TIMELOCK, SETTLEMENT_AWARD_ID_BYTE};
+use crate::limits::{DAY, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY, SETTLEMENT_AWARD_ID_BYTE};
 use crate::storage::PoolKey;
 use crate::types::{
     AwardItem, FeeMode, Ground, Pool, PoolConfig, PoolStatus, PoolTerms, PoolWindows,
@@ -491,6 +491,25 @@ impl Fixture {
         self.client
             .propose_upgrade(&self.admin, &wasm_hash, &self.text(SUCCESSOR_VERSION));
         wasm_hash
+    }
+
+    /// Sets the Resolver and waits until the change is in force.
+    pub fn change_resolver(&self, resolver: &Address) {
+        self.client.set_resolver(&self.admin, resolver);
+        self.advance(RESOLVER_CHANGE_DELAY);
+    }
+
+    /// Writes a guardian in force, as a change that has taken effect leaves
+    /// one, for tests that need a guardian but not the wait for it.
+    pub fn install_guardian(&self) -> Address {
+        let guardian = self.account();
+        self.env.as_contract(&self.pool, || {
+            self.env
+                .storage()
+                .instance()
+                .set(&PoolKey::Guardian, &guardian)
+        });
+        guardian
     }
 
     pub fn emitted(&self) -> ContractEvents {

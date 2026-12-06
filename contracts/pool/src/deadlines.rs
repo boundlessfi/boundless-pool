@@ -4,6 +4,7 @@ use soroban_sdk::{Address, BytesN, Env};
 use crate::access;
 use crate::errors::PoolError;
 use crate::events;
+use crate::governance;
 use crate::limits::RESOLVER_SETTLE_EXTENSION_MAX;
 use crate::stop;
 use crate::storage;
@@ -24,7 +25,10 @@ pub(crate) fn extend_settle_by(
         return Err(PoolError::Stopped);
     }
     let (holder, extension_max) = if by_resolver {
-        (storage::resolver(env), RESOLVER_SETTLE_EXTENSION_MAX)
+        (
+            governance::resolver_in_force(env),
+            RESOLVER_SETTLE_EXTENSION_MAX,
+        )
     } else {
         (
             Some(pool.owner.clone()),
@@ -60,7 +64,7 @@ pub(crate) fn extend_goal_by(
 ) -> Result<(), PoolError> {
     access::require_running(env)?;
     let mut pool = access::open_pool(env, &pid)?;
-    access::authorize(&resolver, storage::resolver(env))?;
+    access::authorize_resolver(env, &resolver)?;
     let goal_by = pool.goal_by.ok_or(PoolError::WrongState)?;
     if pool.goal_extended {
         return Err(PoolError::LimitExceeded);

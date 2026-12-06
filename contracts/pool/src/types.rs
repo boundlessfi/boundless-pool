@@ -18,6 +18,22 @@ pub struct AdminProposal {
     pub expires_at: u64,
 }
 
+// The Resolver from `effective_at`, until then the one in `Resolver`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolverPending {
+    pub resolver: Address,
+    pub effective_at: u64,
+}
+
+// The guardian from `effective_at`, until then the one in `Guardian`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GuardianPending {
+    pub guardian: Address,
+    pub effective_at: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StopIncident {

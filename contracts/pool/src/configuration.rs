@@ -5,9 +5,11 @@ use crate::access;
 use crate::address;
 use crate::errors::PoolError;
 use crate::events;
+use crate::governance::{self, Role};
 use crate::limits::{ADMIN_PENDING_WINDOW, FEE_GRANT_MAX, MAX_FEE_BPS};
 use crate::storage;
 use crate::types::{AdminProposal, ConfigView, FeeGrant, TokenInfo, TokenRegistration};
+use crate::upgrade;
 
 pub(crate) fn check_default_fee(fee_bps: u32) -> Result<(), PoolError> {
     if fee_bps > MAX_FEE_BPS {
@@ -47,13 +49,6 @@ pub(crate) fn register_token(
     Ok(())
 }
 
-fn check_not_resolver(env: &Env, candidate: &Address) -> Result<(), PoolError> {
-    if storage::resolver(env).as_ref() == Some(candidate) {
-        return Err(PoolError::InvalidArgument);
-    }
-    Ok(())
-}
-
 pub(crate) fn propose_admin(
     env: &Env,
     admin: Address,
@@ -61,11 +56,14 @@ pub(crate) fn propose_admin(
 ) -> Result<(), PoolError> {
     access::require_admin(env, &admin)?;
     address::check_role(&new_admin)?;
-    check_not_resolver(env, &new_admin)?;
-    let expires_at = env
+    governance::require_unheld(env, &new_admin, Role::Admin)?;
+    // The new admin accepts one timelock in force from now, for the window
+    // after that.
+    let from = env
         .ledger()
         .timestamp()
-        .saturating_add(ADMIN_PENDING_WINDOW);
+        .saturating_add(upgrade::timelock_in_force(env)?);
+    let expires_at = from.saturating_add(ADMIN_PENDING_WINDOW);
     storage::set_admin_pending(
         env,
         &AdminProposal {
@@ -73,6 +71,7 @@ pub(crate) fn propose_admin(
             expires_at,
         },
     );
+    storage::set_admin_pending_from(env, from);
     events::AdminProposed {
         admin: new_admin,
         expires_at,
@@ -86,12 +85,19 @@ pub(crate) fn accept_admin(env: &Env, new_admin: Address) -> Result<(), PoolErro
     access::require_initialized(env)?;
     let pending = storage::admin_pending(env).ok_or(PoolError::Unauthorized)?;
     access::authorize(&new_admin, Some(pending.admin))?;
-    if env.ledger().timestamp() >= pending.expires_at {
+    let now = env.ledger().timestamp();
+    // A rotation proposed before 3.4.0 has no AdminPendingFrom and is taken
+    // as it was proposed.
+    if now < storage::admin_pending_from(env).unwrap_or(0) {
+        return Err(PoolError::TooEarly);
+    }
+    if now >= pending.expires_at {
         return Err(PoolError::TooLate);
     }
-    check_not_resolver(env, &new_admin)?;
+    governance::require_unheld(env, &new_admin, Role::Admin)?;
     storage::set_admin(env, &new_admin);
     storage::remove_admin_pending(env);
+    storage::remove_admin_pending_from(env);
     events::AdminChanged { admin: new_admin }.publish(env);
     storage::extend_instance(env);
     Ok(())
@@ -175,10 +181,8 @@ pub(crate) fn grant_fee(
 pub(crate) fn set_resolver(env: &Env, admin: Address, resolver: Address) -> Result<(), PoolError> {
     access::require_admin(env, &admin)?;
     address::check_role(&resolver)?;
-    if resolver == admin {
-        return Err(PoolError::InvalidArgument);
-    }
-    storage::set_resolver(env, &resolver);
+    governance::require_unheld(env, &resolver, Role::Resolver)?;
+    governance::change_resolver(env, &resolver);
     events::ResolverSet { resolver }.publish(env);
     storage::extend_instance(env);
     Ok(())
@@ -216,7 +220,7 @@ pub(crate) fn view(env: &Env) -> Result<ConfigView, PoolError> {
         fee_account: storage::fee_account(env).ok_or(missing)?,
         default_fee_bps: storage::default_fee_bps(env).ok_or(missing)?,
         fee_authority: storage::fee_authority(env).ok_or(missing)?,
-        resolver: storage::resolver(env).ok_or(missing)?,
+        resolver: governance::resolver_in_force(env).ok_or(missing)?,
         entries_paused: storage::entries_paused(env),
         upgrades_renounced: storage::upgrades_renounced(env),
     })

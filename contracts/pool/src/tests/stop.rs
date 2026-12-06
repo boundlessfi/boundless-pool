@@ -124,6 +124,7 @@ fn the_gap_runs_from_a_lift_for_the_timelock_in_force() {
 #[test]
 fn a_renewal_needs_a_pending_upgrade() {
     let fixture = Fixture::deployed();
+    fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
 
     assert_eq!(
@@ -135,6 +136,7 @@ fn a_renewal_needs_a_pending_upgrade() {
 #[test]
 fn a_renewal_reaches_the_pending_upgrade_plus_slack() {
     let fixture = Fixture::deployed();
+    fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.propose_successor();
     let cap = renewal_cap(&fixture);
@@ -169,6 +171,7 @@ fn a_renewal_reaches_the_pending_upgrade_plus_slack() {
 #[test]
 fn an_incident_renews_once() {
     let fixture = Fixture::deployed();
+    fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.propose_successor();
     let cap = renewal_cap(&fixture);
@@ -180,6 +183,7 @@ fn an_incident_renews_once() {
 #[test]
 fn a_re_proposal_gives_no_new_renewal() {
     let fixture = Fixture::deployed();
+    fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.propose_successor();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
@@ -197,6 +201,7 @@ fn a_re_proposal_gives_no_new_renewal() {
 #[test]
 fn a_proposal_renews_only_one_incident() {
     let fixture = Fixture::deployed();
+    fixture.install_guardian();
     fixture.propose_successor();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
@@ -215,6 +220,7 @@ fn a_proposal_renews_only_one_incident() {
 #[test]
 fn a_new_proposal_can_renew_a_later_incident() {
     let fixture = Fixture::deployed();
+    fixture.install_guardian();
     fixture.propose_successor();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
@@ -233,6 +239,7 @@ fn a_new_proposal_can_renew_a_later_incident() {
 #[test]
 fn applying_the_upgrade_ends_the_stop() {
     let fixture = Fixture::deployed();
+    fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.propose_successor();
     let cap = renewal_cap(&fixture);
@@ -275,30 +282,43 @@ fn configuration_and_upgrades_run_during_a_pause_and_a_stop() {
     let fixture = Fixture::deployed();
     let admin = &fixture.admin;
     let client = &fixture.client;
-    client.stop(admin, &(START + STOP_MAX));
+    // Proposed a timelock ahead, so the new admin accepts during the stop.
     let new_admin = fixture.account();
+    client.propose_admin(admin, &new_admin);
+    fixture.set_time(START + MIN_TIMELOCK);
+    let now = fixture.now();
+    client.stop(admin, &(now + STOP_MAX));
     let token = fixture.issued_token();
+    let guardian = fixture.install_guardian();
 
     client.set_default_fee(admin, &100);
     client.set_fee_account(admin, &fixture.account());
     client.set_fee_authority(admin, &fixture.account());
     client.set_resolver(admin, &fixture.account());
+    client.guardian_cancel_resolver(&guardian);
+    client.propose_guardian(admin, &fixture.account());
+    client.cancel_guardian(admin);
     client.add_token(admin, &token.address(), &Some(token.issuer().address()));
     client.remove_token(admin, &token.address());
     client.set_timelock(admin, &(MIN_TIMELOCK + 1));
     fixture.propose_successor();
+    client.guardian_cancel_upgrade(&guardian);
+    fixture.propose_successor();
     client.cancel_upgrade(admin);
-    client.propose_admin(admin, &new_admin);
     client.accept_admin(&new_admin);
+    client.propose_admin(&new_admin, &fixture.account());
+    client.guardian_cancel_admin(&guardian);
     let fee_authority = client.config().fee_authority;
     client.grant_fee(
         &fee_authority,
         &fixture.account(),
         &fixture.hash(),
         &0,
-        &(START + 1),
+        &(now + 1),
     );
 
     assert!(client.config().entries_paused);
-    assert_eq!(client.stop_state().unwrap().until, START + STOP_MAX);
+    assert_eq!(client.stop_state().unwrap().until, now + STOP_MAX);
+    client.guardian_lift_stop(&guardian);
+    assert_eq!(client.stop_state().unwrap().until, now);
 }

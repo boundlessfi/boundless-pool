@@ -33,7 +33,9 @@ fn every_invariant_holds_after_every_step_on_the_upgraded_address() {
         |fixture| {
             let case = replay.in_env(fixture.env.clone());
             let after = entries::of(&case.env, &case.events);
-            entries::assert_legacy_kept(&drained, &after, &["Version"]);
+            // The sequence may rotate the admin, the one 1.8.0 key pool v1
+            // writes, with the same type.
+            entries::assert_legacy_kept(&drained, &after, &["Version", "Admin"]);
             case.assert_balances_are_the_listed_surplus();
         },
     );

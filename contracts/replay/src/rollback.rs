@@ -50,6 +50,8 @@ fn a_rollback_after_an_admin_change_hands_1_8_0_the_new_admin() {
     let pool = replay.pool();
     let admin = account(&replay.env);
     pool.propose_admin(&replay.admin, &admin);
+    // A new admin accepts one timelock in force after the proposal.
+    replay.go_to_time(replay.now() + pool.timelock());
     replay.signed(
         &admin,
         &replay.events,

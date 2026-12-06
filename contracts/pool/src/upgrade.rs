@@ -4,6 +4,7 @@ use soroban_sdk::{Address, BytesN, ContractExecutable, Env, String};
 use crate::access;
 use crate::errors::PoolError;
 use crate::events;
+use crate::governance;
 use crate::limits::{
     EVENTS_V1_8_0_WASM_HASH, MAX_TIMELOCK, MIN_TIMELOCK, PRE_INIT_TIMELOCK, UPGRADE_APPLY_WINDOW,
 };
@@ -78,8 +79,7 @@ pub(crate) fn propose(
 
 pub(crate) fn cancel(env: &Env, admin: Address) -> Result<(), PoolError> {
     access::authorize_admin(env, &admin)?;
-    let proposal = storage::upgrade_proposal(env).ok_or(PoolError::UpgradeNotAllowed)?;
-    storage::remove_upgrade_proposal(env);
+    let proposal = take_proposal(env)?;
     events::UpgradeCancelled {
         wasm_hash: proposal.wasm_hash,
     }
@@ -88,10 +88,31 @@ pub(crate) fn cancel(env: &Env, admin: Address) -> Result<(), PoolError> {
     Ok(())
 }
 
+pub(crate) fn guardian_cancel(env: &Env, guardian: Address) -> Result<(), PoolError> {
+    access::require_guardian(env, &guardian)?;
+    let proposal = take_proposal(env)?;
+    events::GuardianUpgradeCancelled {
+        wasm_hash: proposal.wasm_hash,
+    }
+    .publish(env);
+    storage::extend_instance(env);
+    Ok(())
+}
+
+fn take_proposal(env: &Env) -> Result<UpgradeProposal, PoolError> {
+    let proposal = storage::upgrade_proposal(env).ok_or(PoolError::UpgradeNotAllowed)?;
+    storage::remove_upgrade_proposal(env);
+    Ok(proposal)
+}
+
 pub(crate) fn apply(env: &Env, admin: Address) -> Result<(), PoolError> {
     access::authorize_admin(env, &admin)?;
     let proposal = storage::upgrade_proposal(env).ok_or(PoolError::UpgradeNotAllowed)?;
     require_no_rollback(env, &proposal.wasm_hash)?;
+    // An upgrade never lands while the address that may cancel it is changing.
+    if governance::guardian_pending(env).is_some() {
+        return Err(PoolError::UpgradeNotAllowed);
+    }
     let now = env.ledger().timestamp();
     if now < proposal.executable_at {
         return Err(PoolError::TooEarly);
