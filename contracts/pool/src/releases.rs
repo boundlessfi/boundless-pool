@@ -21,6 +21,13 @@ pub(crate) fn release(
     access::require_running(env)?;
     let mut pool = access::open_pool(env, &pid)?;
     let by_manager = access::authorize_by(&by, &pool)?;
+    // A cosign release pays nothing yet: it opens an entry awaiting the
+    // Resolver, which a pending settlement's hashed actions can't name. So it
+    // waits for the settlement, as raise and schedule do; elsewhere a release
+    // pays at once and stays open.
+    if pool.cosign {
+        access::require_no_settlement(&pool)?;
+    }
     let mut record = access::award(env, &pid, &award)?;
     access::require_own(by_manager, &record)?;
     if record.released != expected_released {

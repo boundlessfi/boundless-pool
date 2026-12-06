@@ -1914,6 +1914,83 @@ fn a_crowdfund_whose_builder_stopped_is_settled() {
     fixture.assert_books();
 }
 
+// A cosign release opens an entry the settlement's hashed actions can't name,
+// so it waits until a pending settlement is executed or withdrawn.
+#[test]
+fn a_cosign_release_waits_until_a_pending_settlement_ends() {
+    let fixture = Fixture::unpaused();
+    fixture.accept_fees();
+    let builder = fixture.holder(0);
+    let pid = fixture.create(&builder, &fixture.goal_terms(5_000));
+    let backer = fixture.holder(7_000);
+    let contribution = fixture.fund(&pid, &backer, 6_000);
+    let milestones: std::vec::Vec<AwardItem> =
+        (0..2).map(|_| fixture.item(&builder, 2_000)).collect();
+    fixture.award(&builder, &pid, &milestones);
+    fixture.set_time(GRACE_END);
+    let release = |milestone: &AwardItem, id: &BytesN<32>| {
+        fixture
+            .client
+            .try_release(&builder, &pid, &milestone.award, id, &2_000, &0)
+    };
+
+    let first = fixture.propose_settlement(
+        &pid,
+        &Ground::Overdue,
+        &fixture.actions([SettlementAction::Cancel]),
+    );
+    let fresh = fixture.hash();
+    assert_eq!(
+        contract_error(release(&milestones[0], &fresh)),
+        PoolError::SettlementPending
+    );
+    assert_eq!(
+        fixture
+            .client
+            .get_release(&pid, &milestones[0].award, &fresh),
+        None
+    );
+    // Once the Resolver withdraws it, the release waits for its approval.
+    fixture
+        .client
+        .withdraw_settlement(&fixture.resolver, &pid, &first);
+    release(&milestones[0], &fresh).unwrap().unwrap();
+    fixture.track_release(&pid, &milestones[0].award, &fresh);
+    fixture
+        .client
+        .approve_release(&fixture.resolver, &pid, &milestones[0].award, &fresh);
+
+    let actions = fixture.actions([
+        SettlementAction::Reduce(milestones[1].award.clone(), 2_000),
+        SettlementAction::Cancel,
+    ]);
+    let settlement = fixture.propose_settlement(&pid, &Ground::Overdue, &actions);
+    assert_eq!(
+        contract_error(release(&milestones[1], &fixture.hash())),
+        PoolError::SettlementPending
+    );
+    fixture.advance(NOTICE);
+    fixture
+        .client
+        .execute_settlement(&fixture.resolver, &pid, &settlement, &actions);
+
+    let pool = fixture.client.get_pool(&pid).unwrap();
+    assert_eq!(pool.status, PoolStatus::Cancelled);
+    assert_eq!(pool.refundable, 4_000);
+    fixture.client.refund(
+        &pid,
+        &soroban_sdk::vec![
+            &fixture.env,
+            RefundItem {
+                from: backer.clone(),
+                contribution,
+            }
+        ],
+    );
+    assert_eq!(fixture.balance(&backer), 5_000);
+    fixture.assert_books();
+}
+
 #[test]
 fn cancel_comes_last_and_amounts_are_positive() {
     let program = Program::unlocked();
