@@ -49,6 +49,11 @@ pub(crate) fn charge(env: &Env, token: &Address, fee: i128) -> Result<(), PoolEr
     if !transfer::try_send(env, token, &MuxedAddress::from(fee_account), fee) {
         let owed = math::add(storage::fee_owed(env, token), fee)?;
         storage::set_fee_owed(env, token, owed);
+        events::FeeDeferred {
+            token: token.clone(),
+            amount: fee,
+        }
+        .publish(env);
     }
     Ok(())
 }

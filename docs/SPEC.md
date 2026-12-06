@@ -417,7 +417,7 @@ Left to the platform, not the contract: confirming unknown C and W payees, warni
 - `OnTop`: at `fund` the funder pays `amount + fee`, with `fee = floor(amount * fee_bps / 10,000)`. The pool is credited `amount`. The fee is never refunded, by `withdraw_contribution` or by `refund`.
 - `FromRelease`: each payout of an award takes `fee = floor(gross * fee_bps / 10,000)`, and the recipient gets `gross - fee`. The goal is checked on the gross amounts credited.
 - No fee on `withdraw`, the owner residual, refunds or `claim` (a held amount is already net).
-- The fee goes to the fee account with `try_transfer`. If that fails, the fee is added to `FeeOwed(token)` and anyone can later call `sweep_fees(token)`. A user's call never fails because of the fee account.
+- The fee goes to the fee account with `try_transfer`. If that fails, the fee is added to `FeeOwed(token)`, `fee_deferred` reports the token and the fee, and anyone can later call `sweep_fees(token)`. A user's call never fails because of the fee account.
 - Rounding is floor everywhere. The recipient keeps the rounding on fees. Pro-rata refunds leave at most one base unit per contribution in the contract, which no entrypoint can move (surplus).
 - A fee that rounds to 0 makes no transfer.
 
@@ -458,7 +458,7 @@ The platform marks a pool live only when its `pool_created` event matches the in
 - Checks: init, stop, pause, pool, open, live.
 - Preconditions: `from` is not the contract; `amount > 0`; `Contribution(pid, from, contribution)` is absent; in a goal pool, `now < goal_by` (`TooLate`). Pools without a goal take funds at any time while Open.
 - Effects: writes the contribution; adds `amount` to `owner_funded` when `from` is the owner, else to `backer_funded`; transfers `amount + fee` from `from` to the contract (a failure fails the call, `TransferFailed`); then pays the fee out as in section 7.
-- Events: `funded`.
+- Events: `funded`, after `fee_deferred` when the fee account can't take the fee.
 
 **`extend_settle_by(by, pid, to)`**
 
@@ -806,7 +806,7 @@ Every payout of an award goes through one procedure, `pay(pool, award, gross)`:
 
 1. `fee = floor(gross * fee_bps / 10,000)` in a `FromRelease` pool, else 0; `net = gross - fee`.
 2. Add `gross` to `award.released` and `pool.released`, and write both.
-3. If `fee > 0`, `try_transfer` it to the fee account; on failure add it to `FeeOwed(token)`.
+3. If `fee > 0`, `try_transfer` it to the fee account; on failure add it to `FeeOwed(token)` and emit `fee_deferred`.
 4. Ask the token whether the recipient's base address can hold it: `authorized(recipient.address())` must return `Ok(true)`, which is the check the token's own `transfer` makes before it credits a holder (an authorized trustline for a G; for a C an authorized balance, or none yet on an asset that doesn't require authorization). If it does, `try_transfer` `net` to `award.recipient` (the `MuxedAddress`).
 5. If the token said no, or the transfer failed, add `net` to `award.held`, write the award, and emit `payment_deferred` with that `net`. The payout event, emitted after it, then shows `paid = 0`. The fee is taken either way, so `claim` takes none.
 
@@ -816,7 +816,7 @@ Step 4 asks before it transfers because a refused transfer can fail the transact
 
 ## 10. Events
 
-Every event is published by the pool contract. Its topics are a vector: the event's name as a `Symbol`, then the topics listed below, which are the `pid` for pool events and `fee_granted`, the token for `fees_swept`, and none for the other configuration events. No topic equals one of 1.8.0's (section 16).
+Every event is published by the pool contract. Its topics are a vector: the event's name as a `Symbol`, then the topics listed below, which are the `pid` for pool events and `fee_granted`, the token for `fees_swept` and `fee_deferred`, and none for the other configuration events. No topic equals one of 1.8.0's (section 16).
 
 The data takes one of two formats, given per event:
 
@@ -827,7 +827,7 @@ Values are encoded as `#[contracttype]` encodes them: `PoolTerms` as a map of it
 
 Each payout of an award emits exactly one payout event: `awarded` when paid at award, `released`, `executed`, or `claimed`. It carries `to`, the recipient's base address, and `to_muxed_id`, its muxed id or `Void`, like the SAC's own `transfer` event. In `awarded`, `released` is the award's amount when it was paid at award and 0 otherwise. In `awarded`, `released` and `executed`, `fee` is the fee taken (0 in an `OnTop` pool), `paid` is what the recipient received, and `released - fee - paid` is what was held; a held payout's event is preceded by `payment_deferred` with that amount. `claimed` pays a held amount and takes no fee.
 
-Within a call, the token's `transfer` events for a step come before the pool's event for it. `execute_settlement` emits each applied action's event in order, then `settlement_executed`, which also clears the pool's `settlement_requested` and `pending_settlement`; `cancelled` clears `pending_settlement` and leaves the settlement Proposed. Init emits `initialized`, then one `token_added` per token. `apply_upgrade` emits `upgrade_completed` before the new code takes over at the end of the call.
+Within a call, the token's `transfer` events for a step come before the pool's event for it. A fee the fee account can't take emits `fee_deferred` where its `transfer` would have been: before `funded`, and before a payout's `payment_deferred` and payout event. `execute_settlement` emits each applied action's event in order, then `settlement_executed`, which also clears the pool's `settlement_requested` and `pending_settlement`; `cancelled` clears `pending_settlement` and leaves the settlement Proposed. Init emits `initialized`, then one `token_added` per token. `apply_upgrade` emits `upgrade_completed` before the new code takes over at the end of the call.
 
 The events don't repeat what the caller chose and the reads return: an award's due schedule, `expires_at` and `by_manager` come from `get_award`, and the pool's `manager_allocated` from `get_pool`.
 
@@ -882,6 +882,7 @@ The events don't repeat what the caller chose and the reads return: an award's d
 | `upgrade_completed` | none | map | `wasm_hash: BytesN<32>`, `version: String` | `apply_upgrade` |
 | `upgrades_renounced` | none | map | none | `renounce_upgrades` |
 | `fees_swept` | `token: Address` | map | `amount: i128` | `sweep_fees` |
+| `fee_deferred` | `token: Address` | map | `amount: i128` | `fund` and the payout procedure, when the fee account can't take a fee and it is added to `FeeOwed` |
 
 A unit test reads this table and fails unless it matches the contract's event specs exactly.
 
@@ -889,7 +890,7 @@ A unit test reads this table and fails unless it matches the contract's event sp
 
 A transaction holds at most 16,384 bytes of contract events, the token's included. Measured on the SDK 30 host, whose test assets have the three-letter code `aaa`, an award paid at once costs, per item in a `FromRelease` pool, 768 bytes to a G, 760 to a C, 836 to an M and 828 to a W: the fee's `transfer` (240), the recipient's `transfer` (236 to 300) and `awarded` (284 to 296). An `OnTop` pool has no fee transfer. A settlement adds `settlement_executed` (240 bytes); an `Award` action costs what an award paid at once does, and a `PayRequest` pays with `released`, 20 bytes more than `awarded`, and only to a G or a C, since a muxed recipient can't request payment. A token transfer names its asset as `CODE:ISSUER` in a topic, so a twelve-letter code adds 12 bytes to each transfer, 24 to an item that pays a fee.
 
-The `authorized` call before each payout (section 9) emits no event, so these sizes hold. So `MAX_BATCH` is 18 (Q2). The largest batch is a settlement of 18 `Award` actions to M recipients in a `FromRelease` pool of a twelve-letter asset: `240 + 18 * (836 + 24) = 15,720` bytes. At 19 that batch is 16,580 bytes and fails. The unit tests measure awards, settlement awards and paid requests at `MAX_BATCH` for every recipient and fee mode, and add the longest code's bytes.
+The `authorized` call before each payout (section 9) emits no event, so these sizes hold. A fee the fee account can't take emits `fee_deferred` (160 bytes) in place of the fee's `transfer` (240), and it names the token by address, not by asset code, so a deferred fee only lowers an item's cost. So `MAX_BATCH` is 18 (Q2). The largest batch is a settlement of 18 `Award` actions to M recipients in a `FromRelease` pool of a twelve-letter asset: `240 + 18 * (836 + 24) = 15,720` bytes. At 19 that batch is 16,580 bytes and fails. The unit tests measure awards, settlement awards and paid requests at `MAX_BATCH` for every recipient and fee mode, and add the longest code's bytes.
 
 ## 11. Invariants
 
@@ -1064,6 +1065,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 36. The Resolver's `extend_settle_by` is capped at `RESOLVER_SETTLE_EXTENSION_MAX`, 365 days past `settle_by_original`, and refused during a stop. Without a cap one Resolver call could set `settle_by` to the largest `u64`, which puts the long stop out of reach and takes away the wind-down invariant 16 gives funders when no role acts. With it, the long stop of a pool is at most 365 days plus its `long_stop` window (730 days at most) after `settle_by_original`. A stop blocks the exits, so an extension during one would move the long stop while funders can't act; the Resolver waits until the stop ends. The owner's path is unchanged and stays open during a pause and a stop, so an owner can still end an overdue ground during a notice (TEST-PLAN S10). The cap only refuses new extensions: a `settle_by` the Resolver set under an earlier version stays.
 37. `create_pool` refuses a `settle_by` more than `SETTLE_BY_MAX_AHEAD`, 3 years, ahead (`InvalidArgument`). Every deadline of a pool counts from `settle_by`, so without a bound an owner could create a pool whose long stop saturates at the largest `u64` and never comes. With item 36, a new pool's latest long stop is 2,190 days after its creation, and no sum of its times saturates. A later version can change the bound for new pools only, as with the window bounds (Q5).
 38. A settlement executes only within `SETTLEMENT_EXECUTE_WINDOW`, 30 days after its notice ends, and from then anyone can mark it Withdrawn with `expire_settlement`. A Proposed settlement holds its pool's `SettlementPending` refusals (`raise`, `schedule`, an `award` not paid at once, `withdraw`, a decline, a second proposal), so without the window the Resolver could leave a proposal in place, by choice or by losing its key, and block those calls until the long stop, then execute months later against a pool the owner had since changed. The window is computed from the stored `executable_at`, so `Settlement` keeps its shape, and a settlement proposed under an earlier version has the same window: one whose window has passed when this version is applied can't execute, and anyone may expire it at once. A pause or a stop doesn't lengthen the window; a settlement it outlasts is proposed again, with a new notice. `expire_settlement` needs no signature and moves no money, so like `withdraw_settlement` it runs during a pause and a stop and on a Cancelled pool, where a cancel left its settlement Proposed.
+39. A fee added to `FeeOwed` emits `fee_deferred { token, amount }`. Before, a deferral showed only as a fee in `funded` or a payout event with no matching transfer, so an indexer had to infer it, and `FeeOwed` changed with no event of its own. Now `FeeOwed(token)` is the sum of `fee_deferred` amounts since the last `fees_swept`. The topic is the token, as in `fees_swept`, because `FeeOwed` is kept per token, not per pool; the pool and step are those of the `funded` or payout event that follows it in the same call.
 
 ## 16. Appendix: 1.8.0 key names and event topics
 

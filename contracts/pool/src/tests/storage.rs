@@ -64,6 +64,7 @@ pub(super) fn pool_event_specs() -> Vec<Vec<u8>> {
         events::PoolCreated::spec_xdr().to_vec(),
         events::Funded::spec_xdr().to_vec(),
         events::FeesSwept::spec_xdr().to_vec(),
+        events::FeeDeferred::spec_xdr().to_vec(),
         events::SettleByExtended::spec_xdr().to_vec(),
         events::GoalExtended::spec_xdr().to_vec(),
         events::Withdrawn::spec_xdr().to_vec(),

@@ -452,6 +452,8 @@ struct Payouts {
     paid: Vec<Flow>,
     fees: i128,
     fees_paid: i128,
+    fees_deferred: i128,
+    fees_swept: i128,
     released: Vec<i128>,
     unpaid: Vec<i128>,
     deferred: Vec<i128>,
@@ -1747,7 +1749,16 @@ impl World {
                 !events_v1_8_0::TOPICS.contains(&name.as_str()),
                 "invariant 20"
             );
-            let Some(pid) = body.topics.get(1).filter(|_| name != "fees_swept") else {
+            match name.as_str() {
+                "fee_deferred" => payouts.fees_deferred += int(field(&body.data, "amount")),
+                "fees_swept" => payouts.fees_swept += int(field(&body.data, "amount")),
+                _ => {}
+            }
+            let Some(pid) = body
+                .topics
+                .get(1)
+                .filter(|_| name != "fees_swept" && name != "fee_deferred")
+            else {
                 continue;
             };
             let pool = self.pool_index(&bytes(pid));
@@ -1796,6 +1807,11 @@ impl World {
             payouts.fees_paid,
             payouts.fees + before.fee_owed - after.fee_owed,
             "invariant 6"
+        );
+        assert_eq!(
+            payouts.fees_deferred - payouts.fees_swept,
+            after.fee_owed - before.fee_owed,
+            "every fee owed is announced by fee_deferred"
         );
     }
 
