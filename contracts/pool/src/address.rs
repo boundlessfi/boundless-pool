@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-use soroban_sdk::{token::StellarAssetClient, Address, Bytes, Env, Executable, MuxedAddress, Vec};
+use soroban_sdk::token::{StellarAssetClient, TokenClient};
+use soroban_sdk::{Address, Bytes, Env, Executable, MuxedAddress, Vec};
 
 use crate::errors::PoolError;
 
@@ -27,6 +28,22 @@ pub fn is_stellar_asset(address: &Address) -> bool {
 
 pub fn check_token(token: &Address) -> Result<(), PoolError> {
     require(is_stellar_asset(token))
+}
+
+// The host names a Stellar Asset Contract `native`, or `CODE:ISSUER` with the
+// issuer's strkey, so the issuer passed with it must be the one its name gives.
+// Called only on a token check_token passed, so only a SAC's code runs.
+pub fn check_issuer(env: &Env, token: &Address, issuer: &Option<Address>) -> Result<(), PoolError> {
+    let name = TokenClient::new(env, token).name().to_bytes();
+    let named = match issuer {
+        None => name == Bytes::from_slice(env, b"native"),
+        Some(issuer) => {
+            let mut suffix = Bytes::from_slice(env, b":");
+            suffix.append(&issuer.to_string().to_bytes());
+            name.len() > suffix.len() && name.slice(name.len() - suffix.len()..) == suffix
+        }
+    };
+    require(named)
 }
 
 pub fn check_role(role: &Address) -> Result<(), PoolError> {

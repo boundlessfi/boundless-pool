@@ -10,10 +10,11 @@ use soroban_sdk::testutils::{
 };
 use soroban_sdk::token::{StellarAssetClient, TokenClient};
 use soroban_sdk::xdr::{
-    AccountEntry, AccountEntryExt, AccountId, Asset, ContractEvent, ContractEventBody,
-    ContractEventType, LedgerEntry, LedgerEntryData, LedgerEntryExt, LedgerKey, LedgerKeyAccount,
-    LedgerKeyTrustLine, Limits, PublicKey, ScAddress, ScVal, SequenceNumber, Thresholds,
-    TrustLineAsset, TrustLineEntry, TrustLineEntryExt, TrustLineFlags, Uint256, WriteXdr,
+    AccountEntry, AccountEntryExt, AccountId, AlphaNum12, AlphaNum4, Asset, AssetCode12,
+    AssetCode4, ContractEvent, ContractEventBody, ContractEventType, LedgerEntry, LedgerEntryData,
+    LedgerEntryExt, LedgerKey, LedgerKeyAccount, LedgerKeyTrustLine, Limits, PublicKey, ScAddress,
+    ScVal, SequenceNumber, Thresholds, TrustLineAsset, TrustLineEntry, TrustLineEntryExt,
+    TrustLineFlags, Uint256, WriteXdr,
 };
 use soroban_sdk::{
     contract, contractimpl, contracttype, vec, Address, Bytes, BytesN, ContractExecutable, Env,
@@ -259,6 +260,32 @@ impl Fixture {
 
     pub fn issued_token(&self) -> StellarAssetContract {
         self.env.register_stellar_asset_contract_v2(self.account())
+    }
+
+    /// Deploys the Stellar Asset Contract of the asset `code`, of 1 to 12
+    /// letters, issued by `issuer`.
+    pub fn asset_contract(&self, code: &str, issuer: &Address) -> Address {
+        let issuer = AccountId::try_from(issuer).unwrap();
+        let asset = if code.len() <= 4 {
+            let mut asset_code = [0; 4];
+            asset_code[..code.len()].copy_from_slice(code.as_bytes());
+            Asset::CreditAlphanum4(AlphaNum4 {
+                asset_code: AssetCode4(asset_code),
+                issuer,
+            })
+        } else {
+            let mut asset_code = [0; 12];
+            asset_code[..code.len()].copy_from_slice(code.as_bytes());
+            Asset::CreditAlphanum12(AlphaNum12 {
+                asset_code: AssetCode12(asset_code),
+                issuer,
+            })
+        };
+        let xdr = asset.to_xdr(Limits::none()).unwrap();
+        self.env
+            .deployer()
+            .with_stellar_asset(Bytes::from_slice(&self.env, &xdr))
+            .deploy()
     }
 
     pub fn hash(&self) -> BytesN<32> {

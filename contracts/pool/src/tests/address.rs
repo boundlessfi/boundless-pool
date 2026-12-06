@@ -2,8 +2,8 @@
 use soroban_sdk::{vec, Address, MuxedAddress};
 
 use crate::address::{
-    check_fee_account, check_funder, check_manager, check_owner, check_payee, check_role,
-    check_token, PayeeContext,
+    check_fee_account, check_funder, check_issuer, check_manager, check_owner, check_payee,
+    check_role, check_token, PayeeContext,
 };
 use crate::errors::PoolError;
 use crate::testutils::fixtures::{
@@ -232,4 +232,44 @@ fn only_stellar_asset_contracts_are_tokens() {
     assert_eq!(check_token(&fixture.deployed_contract()), refused);
     assert_eq!(check_token(&fixture.account()), refused);
     assert_eq!(check_token(&missing_contract(&fixture.env)), refused);
+}
+
+#[test]
+fn a_token_takes_only_the_issuer_its_name_gives() {
+    let fixture = Fixture::deployed();
+    let env = &fixture.env;
+    let refused = Err(PoolError::InvalidArgument);
+    let issuer = fixture.account();
+    let other = fixture.account();
+    let usdc = fixture.usdc.address();
+
+    assert_eq!(
+        check_issuer(env, &usdc, &Some(fixture.usdc_issuer())),
+        Ok(())
+    );
+    assert_eq!(check_issuer(env, &usdc, &Some(other.clone())), refused);
+    assert_eq!(
+        check_issuer(env, &usdc, &Some(fixture.pool.clone())),
+        refused
+    );
+    assert_eq!(check_issuer(env, &usdc, &None), refused);
+    assert_eq!(check_issuer(env, &fixture.native, &None), Ok(()));
+    assert_eq!(
+        check_issuer(env, &fixture.native, &Some(issuer.clone())),
+        refused
+    );
+    for code in ["A", "USDC", "ABCDE", "ABCDEFGHIJKL"] {
+        let token = fixture.asset_contract(code, &issuer);
+        assert_eq!(
+            check_issuer(env, &token, &Some(issuer.clone())),
+            Ok(()),
+            "{code}"
+        );
+        assert_eq!(
+            check_issuer(env, &token, &Some(other.clone())),
+            refused,
+            "{code}"
+        );
+        assert_eq!(check_issuer(env, &token, &None), refused, "{code}");
+    }
 }

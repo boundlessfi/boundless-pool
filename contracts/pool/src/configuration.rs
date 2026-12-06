@@ -28,6 +28,7 @@ pub(crate) fn register_token(
     {
         return Err(PoolError::InvalidArgument);
     }
+    address::check_issuer(env, &registration.token, &registration.issuer)?;
     if storage::token(env, &registration.token).is_some() {
         return Err(PoolError::AlreadyExists);
     }
