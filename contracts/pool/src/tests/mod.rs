@@ -7,6 +7,7 @@ mod deadlines;
 mod events;
 mod fees;
 mod funding;
+mod governance;
 mod init;
 mod long_stop;
 mod managers;
