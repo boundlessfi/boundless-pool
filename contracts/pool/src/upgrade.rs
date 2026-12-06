@@ -35,6 +35,12 @@ fn require_no_rollback(env: &Env, wasm_hash: &BytesN<32>) -> Result<(), PoolErro
     if storage::funded(env) && wasm_hash.to_array() == EVENTS_V1_8_0_WASM_HASH {
         return Err(PoolError::UpgradeNotAllowed);
     }
+    // The testnet events contract ran 2.1.0 before pool v1, which can't see
+    // pool v1's entries either.
+    #[cfg(feature = "testnet")]
+    if storage::funded(env) && wasm_hash.to_array() == crate::limits::EVENTS_V2_1_0_WASM_HASH {
+        return Err(PoolError::UpgradeNotAllowed);
+    }
     Ok(())
 }
 

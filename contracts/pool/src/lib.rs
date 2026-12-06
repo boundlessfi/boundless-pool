@@ -36,6 +36,11 @@ extern crate std;
 #[cfg(all(test, not(any(feature = "testnet", feature = "upgrade-test"))))]
 mod tests;
 
+// The checks of the testnet build, run with `--features testnet`.
+#[cfg(all(test, feature = "testnet", not(feature = "upgrade-test")))]
+#[path = "tests/testnet.rs"]
+mod testnet_tests;
+
 #[cfg(any(test, feature = "testutils"))]
 pub mod testutils;
 

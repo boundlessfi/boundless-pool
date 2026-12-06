@@ -76,6 +76,12 @@ fn proposal_refusals() {
     );
 }
 
+// Events 2.1.0's Wasm hash, which only the testnet build refuses.
+const EVENTS_V2_1_0: [u8; 32] = [
+    0xc7, 0x42, 0xcb, 0x96, 0xe0, 0xa9, 0x2f, 0x10, 0x24, 0x1c, 0xe3, 0xd3, 0x5c, 0xd2, 0x1b, 0x09,
+    0xb2, 0xf3, 0x82, 0xfc, 0x4f, 0x46, 0x96, 0xa1, 0xb5, 0xfa, 0xc2, 0x90, 0xd1, 0xb9, 0xcd, 0x38,
+];
+
 fn funded(fixture: &Fixture) -> Option<bool> {
     fixture.env.as_contract(&fixture.pool, || {
         fixture.env.storage().instance().get(&PoolKey::Funded)
@@ -125,6 +131,24 @@ fn events_1_8_0_is_refused_once_a_pool_is_funded() {
     );
     fixture.client.cancel_upgrade(&fixture.admin);
     fixture.propose_successor();
+}
+
+// The mainnet build refuses only 1.8.0's Wasm once a pool is funded. The
+// testnet build also refuses events 2.1.0's, which `tests/testnet.rs` checks.
+#[test]
+fn the_mainnet_build_still_takes_events_2_1_0_once_funded() {
+    let fixture = Fixture::unpaused();
+    let (admin, client) = (&fixture.admin, &fixture.client);
+    let events = BytesN::from_array(&fixture.env, &EVENTS_V2_1_0);
+    let label = fixture.text("2.1.0");
+    let owner = fixture.holder(2_050);
+    let pid = fixture.create(&owner, &fixture.terms());
+    fixture.fund(&pid, &owner, 1_000);
+    assert_eq!(funded(&fixture), Some(true));
+
+    client.propose_upgrade(admin, &events, &label);
+
+    assert_eq!(client.upgrade_proposal().unwrap().wasm_hash, events);
 }
 
 // The flag is written once, so later funds don't rewrite the instance; an
