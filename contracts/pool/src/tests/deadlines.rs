@@ -4,7 +4,7 @@ use soroban_sdk::{Address, BytesN};
 use crate::errors::PoolError;
 use crate::events;
 use crate::limits::{DAY, RESOLVER_SETTLE_EXTENSION_MAX, STOP_MAX};
-use crate::testutils::fixtures::{contract_error, Fixture, GOAL_BY, SETTLE_BY, START};
+use crate::testutils::fixtures::{contract_error, windows, Fixture, GOAL_BY, SETTLE_BY, START};
 use crate::types::{CancelReason, PoolStatus, PoolTerms};
 
 const OWNER_CAP: u64 = SETTLE_BY + 90 * DAY;
@@ -154,6 +154,60 @@ fn the_long_stop_stays_in_reach_after_the_resolvers_longest_extension() {
     assert_eq!(
         fixture.client.get_pool(&pid).unwrap().status,
         PoolStatus::Cancelled
+    );
+    fixture.assert_books();
+}
+
+// From the long stop anyone may wind a pool down, so neither the owner nor
+// the Resolver can move settle_by, and with it the long stop, back out of
+// reach.
+#[test]
+fn settle_by_is_not_extended_from_the_long_stop() {
+    let fixture = Fixture::unpaused();
+    fixture.accept_fees();
+    let owner = fixture.holder(2_000);
+    let pid = fixture.create(
+        &owner,
+        &PoolTerms {
+            locked: true,
+            ..fixture.terms()
+        },
+    );
+    let backer = fixture.holder(1_100);
+    fixture.fund(&pid, &backer, 1_000);
+    let long_stop = SETTLE_BY + windows().long_stop;
+    fixture.set_time(long_stop - 1);
+    fixture
+        .client
+        .extend_settle_by(&fixture.resolver, &pid, &(SETTLE_BY + 1));
+    fixture.set_time(long_stop + 1);
+
+    for (by, to) in [
+        (&owner, SETTLE_BY + DAY),
+        (&fixture.resolver, SETTLE_BY + DAY),
+        (&fixture.resolver, RESOLVER_CAP),
+    ] {
+        assert_eq!(
+            settle_by_refusal(&fixture, by, &pid, to),
+            PoolError::TooLate
+        );
+    }
+    assert_eq!(
+        fixture.client.get_pool(&pid).unwrap().settle_by,
+        SETTLE_BY + 1
+    );
+    fixture.env.set_auths(&[]);
+    fixture.client.cancel(&pid);
+    fixture.env.mock_all_auths();
+    assert_eq!(
+        fixture.emitted(),
+        [fixture.event(events::Cancelled {
+            pid: pid.clone(),
+            reason: CancelReason::LongStop,
+            refundable: 1_000,
+            residual: 0,
+            residual_paid: 0,
+        })]
     );
     fixture.assert_books();
 }

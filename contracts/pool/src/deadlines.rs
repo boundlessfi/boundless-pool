@@ -17,6 +17,9 @@ pub(crate) fn extend_settle_by(
 ) -> Result<(), PoolError> {
     access::require_initialized(env)?;
     let mut pool = access::open_pool(env, &pid)?;
+    // From the long stop anyone may wind the pool down, and no extension
+    // moves that point back out of reach.
+    access::require_live(env, &pool)?;
     // An owner that is also the Resolver is held to the owner's cap.
     let by_resolver = by != pool.owner;
     // The owner's path stays open during a stop, so an owner can still end an
