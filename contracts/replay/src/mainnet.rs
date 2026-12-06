@@ -69,7 +69,7 @@ pub fn release_wasm() -> StdVec<u8> {
 
 /// An earlier pool v1 release, `fixtures/pool-<version>.wasm` as
 /// `fixtures/manifest.json` lists it, for the in-place upgrade of an instance
-/// that runs it (TEST-PLAN R13 and R14).
+/// that runs it (TEST-PLAN R13 to R16).
 pub fn released_wasm(version: &str) -> StdVec<u8> {
     std::fs::read(fixture_path(&format!("pool-{version}.wasm"))).unwrap()
 }
