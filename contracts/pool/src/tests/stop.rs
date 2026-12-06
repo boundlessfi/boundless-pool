@@ -1,0 +1,304 @@
+// SPDX-License-Identifier: MIT
+use crate::errors::PoolError;
+use crate::events;
+use crate::limits::{DAY, HOUR, MIN_TIMELOCK, STOP_MAX, STOP_RENEWAL_SLACK};
+use crate::storage;
+use crate::testutils::fixtures::{contract_error, Fixture, START};
+use crate::types::StopState;
+
+fn renewal_cap(fixture: &Fixture) -> u64 {
+    fixture
+        .client
+        .upgrade_proposal()
+        .map(|proposal| proposal.executable_at + STOP_RENEWAL_SLACK)
+        .unwrap()
+}
+
+fn stop_refusal(fixture: &Fixture, until: u64) -> PoolError {
+    contract_error(fixture.client.try_stop(&fixture.admin, &until))
+}
+
+#[test]
+fn a_stop_opens_an_incident_of_at_most_stop_max() {
+    let fixture = Fixture::deployed();
+    let until = START + STOP_MAX;
+
+    assert_eq!(
+        contract_error(fixture.client.try_stop(&fixture.account(), &until)),
+        PoolError::Unauthorized
+    );
+    assert_eq!(stop_refusal(&fixture, START), PoolError::LimitExceeded);
+    assert_eq!(stop_refusal(&fixture, until + 1), PoolError::LimitExceeded);
+
+    fixture.client.stop(&fixture.admin, &until);
+
+    fixture.assert_signed_only_by(&fixture.admin, "stop", (fixture.admin.clone(), until));
+    assert_eq!(
+        fixture.emitted(),
+        [fixture.event(events::Stopped {
+            until,
+            renewal: false,
+        })]
+    );
+    assert_eq!(
+        fixture.client.stop_state(),
+        Some(StopState {
+            until,
+            started_at: START,
+            renewed: false,
+        })
+    );
+}
+
+#[test]
+fn a_stop_holds_until_its_end_and_not_at_it() {
+    let fixture = Fixture::deployed();
+    let until = START + STOP_MAX;
+    fixture.client.stop(&fixture.admin, &until);
+
+    fixture.set_time(until - 1);
+    assert_eq!(stop_refusal(&fixture, until + 1), PoolError::LimitExceeded);
+
+    fixture.set_time(until);
+    assert_eq!(
+        contract_error(fixture.client.try_lift_stop(&fixture.admin)),
+        PoolError::WrongState
+    );
+}
+
+#[test]
+fn a_new_incident_waits_one_timelock_after_the_last_one_ends() {
+    let fixture = Fixture::deployed();
+    let until = START + STOP_MAX;
+    fixture.client.stop(&fixture.admin, &until);
+    let reopen = until + MIN_TIMELOCK;
+
+    fixture.set_time(until);
+    assert_eq!(
+        stop_refusal(&fixture, until + STOP_MAX),
+        PoolError::LimitExceeded
+    );
+    fixture.set_time(reopen - 1);
+    assert_eq!(stop_refusal(&fixture, reopen), PoolError::LimitExceeded);
+
+    fixture.set_time(reopen);
+    fixture.client.stop(&fixture.admin, &(reopen + STOP_MAX));
+
+    assert_eq!(
+        fixture.client.stop_state(),
+        Some(StopState {
+            until: reopen + STOP_MAX,
+            started_at: reopen,
+            renewed: false,
+        })
+    );
+}
+
+#[test]
+fn the_gap_runs_from_a_lift_for_the_timelock_in_force() {
+    let fixture = Fixture::deployed();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.advance(60);
+    fixture.client.lift_stop(&fixture.admin);
+    let lifted = fixture.now();
+    let timelock = MIN_TIMELOCK + DAY;
+    fixture.client.set_timelock(&fixture.admin, &timelock);
+
+    fixture.set_time(lifted + MIN_TIMELOCK);
+    assert_eq!(
+        stop_refusal(&fixture, lifted + MIN_TIMELOCK + STOP_MAX),
+        PoolError::LimitExceeded
+    );
+
+    fixture.set_time(lifted + timelock);
+    fixture
+        .client
+        .stop(&fixture.admin, &(lifted + timelock + STOP_MAX));
+
+    assert_eq!(
+        fixture.client.stop_state().unwrap().started_at,
+        lifted + timelock
+    );
+}
+
+#[test]
+fn a_renewal_needs_a_pending_upgrade() {
+    let fixture = Fixture::deployed();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+
+    assert_eq!(
+        stop_refusal(&fixture, START + STOP_MAX + 1),
+        PoolError::LimitExceeded
+    );
+}
+
+#[test]
+fn a_renewal_reaches_the_pending_upgrade_plus_slack() {
+    let fixture = Fixture::deployed();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.propose_successor();
+    let cap = renewal_cap(&fixture);
+    assert_eq!(cap, START + MIN_TIMELOCK + STOP_RENEWAL_SLACK);
+
+    assert_eq!(stop_refusal(&fixture, cap + 1), PoolError::LimitExceeded);
+    assert_eq!(
+        stop_refusal(&fixture, START + STOP_MAX),
+        PoolError::LimitExceeded
+    );
+
+    fixture.client.stop(&fixture.admin, &cap);
+
+    assert_eq!(
+        fixture.emitted(),
+        [fixture.event(events::Stopped {
+            until: cap,
+            renewal: true,
+        })]
+    );
+    assert_eq!(
+        fixture.client.stop_state(),
+        Some(StopState {
+            until: cap,
+            started_at: START,
+            renewed: true,
+        })
+    );
+    assert!(fixture.client.upgrade_proposal().unwrap().stop_renewed);
+}
+
+#[test]
+fn an_incident_renews_once() {
+    let fixture = Fixture::deployed();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.propose_successor();
+    let cap = renewal_cap(&fixture);
+    fixture.client.stop(&fixture.admin, &(cap - 1));
+
+    assert_eq!(stop_refusal(&fixture, cap), PoolError::LimitExceeded);
+}
+
+#[test]
+fn a_re_proposal_gives_no_new_renewal() {
+    let fixture = Fixture::deployed();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.propose_successor();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
+
+    fixture.client.cancel_upgrade(&fixture.admin);
+    fixture.advance(1);
+    fixture.propose_successor();
+
+    assert_eq!(
+        stop_refusal(&fixture, renewal_cap(&fixture)),
+        PoolError::LimitExceeded
+    );
+}
+
+#[test]
+fn a_proposal_renews_only_one_incident() {
+    let fixture = Fixture::deployed();
+    fixture.propose_successor();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
+    fixture.client.lift_stop(&fixture.admin);
+    fixture.advance(MIN_TIMELOCK);
+    let now = fixture.now();
+
+    fixture.client.stop(&fixture.admin, &(now + HOUR));
+
+    assert_eq!(
+        stop_refusal(&fixture, renewal_cap(&fixture)),
+        PoolError::LimitExceeded
+    );
+}
+
+#[test]
+fn a_new_proposal_can_renew_a_later_incident() {
+    let fixture = Fixture::deployed();
+    fixture.propose_successor();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
+    fixture.client.lift_stop(&fixture.admin);
+    fixture.client.cancel_upgrade(&fixture.admin);
+    fixture.advance(MIN_TIMELOCK);
+    fixture.propose_successor();
+    let now = fixture.now();
+    fixture.client.stop(&fixture.admin, &(now + STOP_MAX));
+
+    fixture.client.stop(&fixture.admin, &renewal_cap(&fixture));
+
+    assert!(fixture.client.stop_state().unwrap().renewed);
+}
+
+#[test]
+fn applying_the_upgrade_ends_the_stop() {
+    let fixture = Fixture::deployed();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.propose_successor();
+    let cap = renewal_cap(&fixture);
+    fixture.client.stop(&fixture.admin, &cap);
+    let executable_at = START + MIN_TIMELOCK;
+    fixture.set_time(executable_at);
+
+    fixture.client.apply_upgrade(&fixture.admin);
+
+    let stopped_until = fixture
+        .env
+        .as_contract(&fixture.pool, || storage::stopped_until(&fixture.env));
+    assert_eq!(stopped_until, executable_at);
+}
+
+#[test]
+fn lifting_ends_the_incident() {
+    let fixture = Fixture::deployed();
+
+    assert_eq!(
+        contract_error(fixture.client.try_lift_stop(&fixture.admin)),
+        PoolError::WrongState
+    );
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    assert_eq!(
+        contract_error(fixture.client.try_lift_stop(&fixture.account())),
+        PoolError::Unauthorized
+    );
+    fixture.advance(60);
+
+    fixture.client.lift_stop(&fixture.admin);
+
+    fixture.assert_signed_only_by(&fixture.admin, "lift_stop", (fixture.admin.clone(),));
+    assert_eq!(fixture.emitted(), [fixture.event(events::StopLifted {})]);
+    assert_eq!(fixture.client.stop_state().unwrap().until, START + 60);
+}
+
+#[test]
+fn configuration_and_upgrades_run_during_a_pause_and_a_stop() {
+    let fixture = Fixture::deployed();
+    let admin = &fixture.admin;
+    let client = &fixture.client;
+    client.stop(admin, &(START + STOP_MAX));
+    let new_admin = fixture.account();
+    let token = fixture.issued_token();
+
+    client.set_default_fee(admin, &100);
+    client.set_fee_account(admin, &fixture.account());
+    client.set_fee_authority(admin, &fixture.account());
+    client.set_resolver(admin, &fixture.account());
+    client.add_token(admin, &token.address(), &Some(token.issuer().address()));
+    client.remove_token(admin, &token.address());
+    client.set_timelock(admin, &(MIN_TIMELOCK + 1));
+    fixture.propose_successor();
+    client.cancel_upgrade(admin);
+    client.propose_admin(admin, &new_admin);
+    client.accept_admin(&new_admin);
+    let fee_authority = client.config().fee_authority;
+    client.grant_fee(
+        &fee_authority,
+        &fixture.account(),
+        &fixture.hash(),
+        &0,
+        &(START + 1),
+    );
+
+    assert!(client.config().entries_paused);
+    assert_eq!(client.stop_state().unwrap().until, START + STOP_MAX);
+}

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT
+use core::ops::RangeInclusive;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const CONFIG_VERSION: u32 = 1;
+
+pub const MAX_FEE_BPS: u32 = 1_000;
+pub const BPS_DENOMINATOR: i128 = 10_000;
+
+pub const HOUR: u64 = 3_600;
+pub const DAY: u64 = 24 * HOUR;
+
+pub const MAX_BATCH: u32 = 18;
+pub const MAX_DUE_ITEMS: u32 = 20;
+pub const MAX_REVIEW: u64 = 30 * DAY;
+
+#[cfg(not(feature = "upgrade-test"))]
+pub const SETTLE_GRACE_BOUNDS: RangeInclusive<u64> = 14 * DAY..=90 * DAY;
+// The test V2 of TEST-PLAN U6 raises the protective bound, so B9 can show that
+// a live pool keeps the windows it was created with.
+#[cfg(feature = "upgrade-test")]
+pub const SETTLE_GRACE_BOUNDS: RangeInclusive<u64> = 21 * DAY..=90 * DAY;
+pub const SETTLEMENT_NOTICE_BOUNDS: RangeInclusive<u64> = 7 * DAY..=30 * DAY;
+pub const GOAL_EXTENSION_BOUNDS: RangeInclusive<u64> = 0..=30 * DAY;
+pub const OWNER_SETTLE_EXTENSION_BOUNDS: RangeInclusive<u64> = 0..=90 * DAY;
+pub const LONG_STOP_BOUNDS: RangeInclusive<u64> = 365 * DAY..=730 * DAY;
+
+pub const STOP_MAX: u64 = 72 * HOUR;
+pub const STOP_RENEWAL_SLACK: u64 = 24 * HOUR;
+
+#[cfg(not(feature = "testnet"))]
+pub const MIN_TIMELOCK: u64 = 7 * DAY;
+#[cfg(feature = "testnet")]
+pub const MIN_TIMELOCK: u64 = 0;
+
+#[cfg(not(feature = "testnet"))]
+pub const PRE_INIT_TIMELOCK: u64 = DAY;
+#[cfg(feature = "testnet")]
+pub const PRE_INIT_TIMELOCK: u64 = 0;
+
+pub const MAX_TIMELOCK: u64 = 30 * DAY;
+pub const UPGRADE_APPLY_WINDOW: u64 = 30 * DAY;
+pub const ADMIN_PENDING_WINDOW: u64 = 7 * DAY;
+pub const FEE_GRANT_MAX: u64 = 30 * DAY;
+
+pub const TTL_REFRESH_MARGIN_LEDGERS: u32 = 17_280;

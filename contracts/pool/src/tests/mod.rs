@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+mod address;
+mod awards;
+mod cancel;
+mod configuration;
+mod deadlines;
+mod events;
+mod fees;
+mod funding;
+mod init;
+mod long_stop;
+mod managers;
+mod pause;
+mod payouts;
+mod pools;
+mod pre_init;
+mod props;
+mod releases;
+mod requests;
+mod scenarios;
+mod settlements;
+mod stop;
+mod storage;
+mod upgrade;
+mod withdrawals;

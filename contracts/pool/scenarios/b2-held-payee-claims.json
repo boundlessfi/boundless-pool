@@ -1,0 +1,37 @@
+{
+  "scenario": "B2",
+  "steps": "The owner creates an OnTop pool at the default fee and funds it. One award batch pays three payees now; the third has no trustline, so its payment is held. That payee adds a trustline and a stranger calls claim.",
+  "pool": { "fee_bps": 250, "fee_mode": "OnTop" },
+  "owner_balance": 20000000000,
+  "fund": 10000000333,
+  "awards": [
+    { "amount": 5000000000, "can_receive": true },
+    { "amount": 3000000000, "can_receive": true },
+    { "amount": 2000000333, "can_receive": false }
+  ],
+  "expect": {
+    "events": [
+      ["pool_created", {}],
+      ["funded", { "amount": 10000000333, "fee": 250000008 }],
+      ["awarded", { "amount": 5000000000, "fee": 0, "paid": 5000000000 }],
+      ["awarded", { "amount": 3000000000, "fee": 0, "paid": 3000000000 }],
+      ["payment_deferred", { "held": 2000000333 }],
+      ["awarded", { "amount": 2000000333, "fee": 0, "paid": 0 }],
+      ["claimed", { "paid": 2000000333 }]
+    ],
+    "after_award": {
+      "owner": 9749999659,
+      "fee_account": 250000008,
+      "contract": 2000000333,
+      "payees": [5000000000, 3000000000, 0],
+      "held": [0, 0, 2000000333],
+      "allocated": 10000000333,
+      "released": 10000000333
+    },
+    "after_claim": {
+      "contract": 0,
+      "payees": [5000000000, 3000000000, 2000000333],
+      "held": [0, 0, 0]
+    }
+  }
+}

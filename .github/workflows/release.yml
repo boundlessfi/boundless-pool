@@ -1,0 +1,119 @@
+# SEP-55 build verification: builds the tagged commit in the pinned image of
+# scripts/reproducible-build.sh, attests the Wasm and publishes it with its
+# source archive. The Wasm is used as built: no --meta and no optimize, since
+# the contract carries its own SEP-46 meta and either step would change the hash.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build on ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag names the package version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' contracts/pool/Cargo.toml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+
+      - name: Build in the pinned image
+        env:
+          BUILD_PLATFORM: linux/${{ matrix.arch }}
+        run: |
+          scripts/reproducible-build.sh "$GITHUB_SHA"
+          cd target/reproducible
+          sha256sum boundless_pool.wasm boundless-pool-source.tar > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Check the SEP-46 meta
+        run: |
+          image=$(sed -n 's/^image=//p' scripts/reproducible-build.sh)
+          meta=$(docker run --rm -v "$PWD/target/reproducible:/wasm:ro" "$image" \
+            contract info meta --wasm /wasm/boundless_pool.wasm --output json)
+          echo "$meta"
+          echo "$meta" | jq -e --arg repo "github:$GITHUB_REPOSITORY" --arg version "${GITHUB_REF_NAME#v}" '
+            map(.sc_meta_v0) as $m
+            | ($m | any(.key == "source_repo" and .val == $repo))
+              and ($m | any(.key == "version" and .val == $version))'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.arch }}
+          path: |
+            target/reproducible/boundless_pool.wasm
+            target/reproducible/boundless-pool-source.tar
+            target/reproducible/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Attest and release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+
+      - name: Compare the two architectures
+        run: |
+          amd64=$(sed -n 's/  boundless_pool.wasm$//p' build-amd64/SHA256SUMS)
+          arm64=$(sed -n 's/  boundless_pool.wasm$//p' build-arm64/SHA256SUMS)
+          {
+            echo "| Architecture | Wasm sha256 |"
+            echo "|---|---|"
+            echo "| amd64 | \`$amd64\` |"
+            echo "| arm64 | \`$arm64\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$amd64" != "$arm64" ]; then
+            echo "::warning::the arm64 build differs from the amd64 build; only amd64 is attested"
+          fi
+
+      - name: Attest the Wasm
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: build-amd64/boundless_pool.wasm
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd build-amd64
+          wasm=$(sed -n 's/  boundless_pool.wasm$//p' SHA256SUMS)
+          source=$(sed -n 's/  boundless-pool-source.tar$//p' SHA256SUMS)
+          cat > notes.md <<EOF
+          Wasm sha256: \`$wasm\`
+
+          Source archive sha256 (SEP-58 \`source_sha256\`): \`$source\`, made with
+          \`git archive --format=tar --prefix=boundless-pool/ $GITHUB_SHA\`.
+
+          Built by \`scripts/reproducible-build.sh\` in run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.
+          Verify with \`gh attestation verify boundless_pool.wasm --repo $GITHUB_REPOSITORY\`.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file notes.md \
+            boundless_pool.wasm boundless-pool-source.tar SHA256SUMS
