@@ -7,8 +7,8 @@ Each program gets its own pool. Funders deposit into it, the owner awards recipi
 | | |
 |---|---|
 | Version | 3.3.0 |
-| Testnet | Running |
-| Mainnet | Not yet deployed. It ships as an in-place upgrade of `CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ`. |
+| Testnet | [`CAG37NQNP6RY7X5PFTZQWAVTJN4FF4QWXZABOIL546VLGKE264GHZF6G`](https://stellar.expert/explorer/testnet/contract/CAG37NQNP6RY7X5PFTZQWAVTJN4FF4QWXZABOIL546VLGKE264GHZF6G), running 3.3.0 (the `testnet` feature build) |
+| Mainnet | Not yet deployed. It ships as an in-place upgrade of [`CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ`](https://stellar.expert/explorer/public/contract/CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ), which runs the events contract 1.8.0 today. |
 | Audit | Not audited |
 
 ## Documentation
