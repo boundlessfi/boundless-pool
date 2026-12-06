@@ -1,6 +1,6 @@
 # boundless-pool v1 specification
 
-Version 3.3.0. Running on Stellar testnet; not yet on mainnet. Not audited.
+Version 3.4.0. Running on Stellar testnet; not yet on mainnet. Not audited.
 
 This is the document a contract engineer builds pool v1 from and an auditor reviews it against. Section 15 lists the choices where the design had more than one reasonable answer, so reviewers can challenge them, and section 14 the questions this version decided or leaves open. The scenario suite, the address matrix, the upgrade replay cases and the property tests are in `TEST-PLAN.md` beside this file.
 
@@ -50,10 +50,10 @@ Non-goals:
 
 ## 2. Versioning and build
 
-- Its own repository and Cargo workspace, `boundless-pool`, with one crate, `contracts/pool`, package version `3.3.0`. `version()` and the `version` meta both read the package version at compile time.
+- Its own repository and Cargo workspace, `boundless-pool`, with one crate, `contracts/pool`, package version `3.4.0`. `version()` and the `version` meta both read the package version at compile time.
 - `soroban-sdk = "=30.0.0"`, pinned once as the workspace dependency; no other SDK version is in the workspace. Build with `stellar contract build` from stellar CLI 30 or later: SDK 30 refuses to build Wasm with an older CLI.
 - Release profile as the workspace: `overflow-checks = true`, plus checked arithmetic that returns `InvalidAmount` where an overflow is reachable from arguments.
-- Contract meta per SEP-46: `version` 3.3.0, `description` and `license` from the package, `source_repo` `github:boundlessfi/boundless-pool` and `home_domain` `boundlessfi.xyz`, as SEP-55 reads them; SEP-58's `bldopt` `--locked`, one flag to an entry as SEP-58 requires, and on a `testnet` build a second `bldopt`, `--features=testnet`, and `network` `testnet`; and the `rsver`, `rssdkver` and `cliver` that the toolchain adds.
+- Contract meta per SEP-46: `version` 3.4.0, `description` and `license` from the package, `source_repo` `github:boundlessfi/boundless-pool` and `home_domain` `boundlessfi.xyz`, as SEP-55 reads them; SEP-58's `bldopt` `--locked`, one flag to an entry as SEP-58 requires, and on a `testnet` build a second `bldopt`, `--features=testnet`, and `network` `testnet`; and the `rsver`, `rssdkver` and `cliver` that the toolchain adds.
 - The Wasm is reproducible. `scripts/reproducible-build.sh [commit]` archives the commit with `git archive --format=tar --prefix=boundless-pool/`, builds it at `/source` in a Linux image built from `rust:1.93.0-slim-bookworm` pinned to its linux/amd64 image `sha256:5c5066e3f3bdd22a5cec7ba22ef0ee6e0bf6eaf63b65b63c9bf25f6f69a5e26a` with stellar CLI 30.0.1 (`cargo install --locked`) and `RUSTUP_TOOLCHAIN=1.93.0`, and prints the sha256 of the archive (SEP-58's `source_sha256`) and of the Wasm. The image follows SEP-58: entrypoint `stellar`, workdir `/source`. `bldimg`, which must name a registry image by its single-architecture digest, is recorded once the image is pushed; `source_sha256` and `source_uri` can't sit in the Wasm they describe, so a release publishes them beside it. Every host builds that same linux/amd64 image (an arm64 host emulates it), so `bldimg` names one single-architecture image; `BUILD_PLATFORM=linux/arm64` builds from the arm64 image `sha256:9a94ba32757132618f161731e0b93b8bbd5a34c10f256a1d883ca50ff4f422f2` only to cross-check the Wasm. The image sets `RUSTC_WRAPPER` to `scripts/rustc-wrapper.sh`, which replaces the `-C metadata` cargo passes to rustc with a hash of the package name and version, crate name and type, features and target. Cargo's own value takes in the proc-macros and build scripts built for the host, so without the wrapper an arm64 host orders the Wasm's functions differently. Releases up to 3.3.0 were built without it; rebuild one with the script at its tag. `.github/workflows/release.yml` is the SEP-55 workflow: on a `v*.*.*` tag that matches the package version it runs the script on amd64 and arm64, checks the Wasm's `source_repo` and `version` and that it has no `network` key, so a `testnet` build can't be released, attests the amd64 Wasm as built (no `--meta`, no optimize) and publishes it with the source archive and both hashes. It fails when the amd64 and arm64 hashes differ, and `.github/workflows/reproducible.yml` runs the same comparison on every pull request that changes a build input.
 - Versions only rise at one address. 3.x releases keep the storage layout: keys are only added and no stored type changes, except fields added to stored structs, which sparse maps allow since Protocol 28 (CAP-86). 3.1.0 adds an entrypoint and an event and no key, so a 3.0.0 instance upgrades to it in place. 3.2.0 changes only what `withdraw` allows, with no new entrypoint, event, key or field, so a 3.1.0 instance upgrades to it in place (TEST-PLAN R13). 3.2.1 changes only when `withdraw` is refused, with no new entrypoint, event, key, field or error, so a 3.2.0 instance upgrades to it in place (TEST-PLAN R14). 3.3.0 changes only which fees `create_pool` takes, with no new entrypoint, event, key, field or error, so a 3.2.1 instance upgrades to it in place (TEST-PLAN R15). Anything else needs a guarded migrate entrypoint and a new replay.
 - A `testnet` feature sets `MIN_TIMELOCK`, `PRE_INIT_TIMELOCK` and `RESOLVER_CHANGE_DELAY` to 0, as the events contract does today for its timelock. Mainnet builds never enable it, and the unit suite runs on the mainnet build only. A `testnet` build marks itself in its meta: `network` is `testnet`, and a second `bldopt` entry, `--features=testnet`, sits beside `--locked`, so a SEP-58 verifier, which takes one flag from each `bldopt` entry, rebuilds it with the feature and nobody can present it as the mainnet Wasm. The mainnet build's meta has no `network` key, and the marking leaves its Wasm, and so its hash, unchanged.
@@ -372,7 +372,7 @@ The upgrade keeps every 1.8.0 entry in place. Two keys with the same variant nam
 - No pool v1 event topic equals any of 1.8.0's 34 topics.
 - A CI test holds the lists in section 16 and fails on any reuse.
 
-1.8.0's other entries stay as inert data: `Paused` (true after the drain), `SupportedToken(..)`, `FeeAccount`, `FeeBps`, `Version` ("3.3.0", written by 1.8.0's own apply), the event records and the rest.
+1.8.0's other entries stay as inert data: `Paused` (true after the drain), `SupportedToken(..)`, `FeeAccount`, `FeeBps`, `Version` (the version string the admin passed to 1.8.0's own apply), the event records and the rest.
 
 ### 5.4 TTL
 
@@ -1005,7 +1005,7 @@ After apply and before the first `fund` at the address, the admin may propose 1.
 
 ### 12.6 Clients across the boundary
 
-- `version()` on pool v1 returns its compiled "3.3.0" and never reads 1.8.0's `Version`.
+- `version()` on pool v1 returns its compiled version and never reads 1.8.0's `Version`.
 - An indexer splits decoding at 1.8.0's `upgrade_applied` event and pool v1's `initialized`. Topics don't overlap, so a decoder can dispatch on (contract, topic) and the version in force at the ledger.
 - Calls are built against the live contract spec; a call built for 1.8.0's `propose_upgrade(hash, version)` does not match pool v1's `propose_upgrade(admin, hash, version)`.
 
