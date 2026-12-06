@@ -380,6 +380,7 @@ enum Act {
     Claim,
     Execute,
     ApproveRelease(usize),
+    Release(usize),
     Settle(usize),
     Decline(usize),
     Expire(usize),
@@ -1038,7 +1039,7 @@ impl World {
                 } else {
                     Vec::new()
                 };
-                self.run(op, Act::Other, tracks, |fixture| {
+                self.run(op, Act::Release(pool), tracks, |fixture| {
                     outcome(
                         fixture
                             .client
@@ -2174,6 +2175,15 @@ impl World {
                         && before.contributions == after.contributions
                         && before.balance == after.balance,
                     "an expiry moves no money and only clears its pending settlement"
+                );
+            }
+            Act::Release(index) => {
+                // A cosign release opens an entry awaiting the Resolver,
+                // which a pending settlement couldn't name.
+                let pool = &before.pools[*index];
+                assert!(
+                    !pool.cosign || pool.pending_settlement.is_none(),
+                    "invariant 25"
                 );
             }
             Act::Allocate(index, recipient, by_manager) => {

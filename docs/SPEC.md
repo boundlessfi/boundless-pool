@@ -516,7 +516,7 @@ The platform marks a pool live only when its `pool_created` event matches the in
 
 Due schedule (Q4): an award's `due` is fixed by the owner or manager at `award`, so a quiet owner can't block it later. It is empty (the whole amount is due at once) or holds at most `MAX_DUE_ITEMS` items, each with `amount > 0`, with `due_at` strictly rising, summing to the award amount. A `pay_now` item and a settlement `Award` have an empty schedule. Whenever an award's amount changes, the schedule changes at its end: `raise` adds to the last item; `reduce`, `expire` and a settlement `Reduce` take from the last items first and drop any that reach 0. An award brought to 0 is left with an empty schedule, so a later `raise` of it is due at once.
 
-Rules for `by`: where an entrypoint takes `by`, it is the owner or the pool's manager. The manager may act only on awards with `by_manager` true and only within its allowance. While a settlement is pending on the pool, `award` items must be `pay_now` (`SettlementPending`), and `raise` and `schedule` fail `SettlementPending`, so the notice period can't be used to put unpaid allocations in the settlement's way. The owner can still pay.
+Rules for `by`: where an entrypoint takes `by`, it is the owner or the pool's manager. The manager may act only on awards with `by_manager` true and only within its allowance. While a settlement is pending on the pool, `award` items must be `pay_now` (`SettlementPending`); `raise` and `schedule` fail `SettlementPending`; and so does `release` in a cosign pool, where it pays nothing yet but opens an `AwaitingApproval` entry that the settlement's hashed actions can't name and whose amount would hold its `Cancel` back. So the notice period can't be used to put unpaid allocations in the settlement's way. The owner can still pay: an award paid at once, and a `release` in a pool that isn't cosign, pay during the notice.
 
 **`award(by, pid, items: Vec<AwardItem>)`**
 
@@ -546,7 +546,7 @@ Rules for `by`: where an entrypoint takes `by`, it is the owner or the pool's ma
 
 - Authorizer: `by`.
 - Checks: init, stop, pool, open. Allowed during a pause: it is an exit.
-- Preconditions: the award exists (`NotFound`); by the manager, its own award (`Unauthorized`); `award.released == expected_released` (`StaleState`); `amount > 0` (`InvalidAmount`); `amount <= releasable(award)` (`InsufficientFunds`).
+- Preconditions: in a cosign pool, no settlement pending (`SettlementPending`); the award exists (`NotFound`); by the manager, its own award (`Unauthorized`); `award.released == expected_released` (`StaleState`); `amount > 0` (`InvalidAmount`); `amount <= releasable(award)` (`InsufficientFunds`).
 - Effects, not cosign: runs the payout procedure for `amount`. No entry is written; `release` names the payout in the event.
 - Effects, cosign: `Scheduled(pid, award, release)` must be absent (`AlreadyExists`); writes it as `AwaitingApproval`, Pending, `not_before = now`, and adds `amount` to `award.scheduled`.
 - Events: `released` (not cosign) or `release_requested` (cosign).
@@ -969,7 +969,7 @@ For a pool, its liability is what the contract owes on its behalf: while Open, `
 22. An upgrade installs only a Wasm hash, only through the admin, only from `executable_at` to `expires_at`, and never while a guardian change is pending; propose and apply work before init; nothing can be proposed after renounce; and 1.8.0's Wasm is neither proposed nor applied once `Funded` is set.
 23. No payout, fee, refund or owner residual tries a transfer to a receiver whose base address the token says can't hold it (`authorized` is not `Ok(true)`): the payout's net amount is held, the fee owed, the refund left open and the residual held instead. Only a refusal `authorized` can't report, a limit on the receiving balance, reaches a failed transfer.
 24. A `withdraw` never leaves `unallocated` below `backer_funded`: it takes only money the owner funded and nobody was awarded, so a cancel right after it refunds every open backer contribution in full.
-25. No `withdraw` lands while a settlement is pending, so the money a settlement was proposed against leaves the pool during its notice only as award payouts.
+25. No `withdraw` lands while a settlement is pending, so the money a settlement was proposed against leaves the pool during its notice only as award payouts. Nor does a `release` in a cosign pool, so no entry awaiting the Resolver's approval opens during a notice.
 26. The guardian moves no money and changes no configuration: each of its calls only removes the pending upgrade, ends a stop that has been renewed, removes a pending admin rotation or removes a pending Resolver change. The admin, the Resolver and the guardian in force are three different addresses.
 
 ## 12. The in-place upgrade
@@ -1044,7 +1044,7 @@ A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the 
 | 21 | `StaleState` | `expected_released` differs |
 | 22 | `TransferFailed` | a transfer the call needs failed: `fund` could not collect, or `withdraw`, `withdraw_contribution`, `claim`, `claim_residual` or `sweep_fees` could not pay |
 | 23 | `SettlementNotAllowed` | the ground does not hold, an action is not allowed for it or follows a `Cancel`, or an `Award` action's id is not reserved or is taken |
-| 24 | `SettlementPending` | the call is barred while a settlement is pending, as `withdraw` and `decline_settlement_request` are, or one is already pending |
+| 24 | `SettlementPending` | the call is barred while a settlement is pending, as `withdraw`, a cosign `release` and `decline_settlement_request` are, or one is already pending |
 | 25 | `UpgradeNotAllowed` | no proposal, one already pending, renounced, unpause after renounce, 1.8.0's Wasm once a pool was funded, or an apply while a guardian change is pending |
 | 26 | `LimitExceeded` | an extension or stop cap, including a stop renewal with no guardian in force |
 
@@ -1089,7 +1089,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 4. A fee discount is a `grant_fee` the owner's `create_pool` consumes, so create keeps one authorizer, the owner. A fee above the default needs no grant: the owner's own signature on `create_pool` agrees to it, and it goes to the fee account, so no one gains by asking it of an owner.
 5. The `Overdue` ground starts the pool's `settle_grace` (14 days by default, never less) after `settle_by`, matching the published rule, and counts awarded but unreleased money, so a crowdfunding pool whose builder stopped delivering can be settled.
 6. `request_settlement` records the owner's ask to call a locked pool off, so that ground is on chain.
-7. While a settlement is pending, awards must be paid at once, and `raise` and `schedule` are refused. `schedule` can't set `not_before` past `settle_by`. Without these, the notice period could be used to block the settlement.
+7. While a settlement is pending, awards must be paid at once, and `raise`, `schedule` and a cosign pool's `release` are refused. A cosign release would open an entry awaiting the Resolver's approval rather than pay, and its amount, which the settlement's published actions can't name, would leave `Reduce` nothing to take and hold `Cancel` back; the release waits for the settlement to be executed, withdrawn or expired, with the error `withdraw` uses (item 35). `schedule` can't set `not_before` past `settle_by`. Without these, the notice period could be used to block the settlement.
 8. From the long stop, any award can expire and Disputed or `AwaitingApproval` entries can be voided by anyone, so the long stop always works, even with no Resolver (invariant 16).
 9. A failed owner residual is held in `residual_held` and paid by `claim_residual`, so an owner can't block backers' refunds by refusing the residual.
 10. A failed fee transfer accrues in `FeeOwed` and is swept later, so the fee account can't block funding or payouts.
