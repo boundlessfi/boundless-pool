@@ -2,6 +2,7 @@
 use soroban_sdk::{contracttype, Address, BytesN, MuxedAddress, String, Vec};
 
 use crate::errors::PoolError;
+use crate::limits::SETTLEMENT_EXECUTE_WINDOW;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -292,6 +293,15 @@ pub struct Settlement {
     pub proposed_at: u64,
     pub executable_at: u64,
     pub state: SettlementState,
+}
+
+impl Settlement {
+    #[must_use]
+    pub fn expires_at(&self) -> u64 {
+        // Computed from the stored executable_at, so the stored type is
+        // unchanged and a settlement proposed under 3.3.0 expires too.
+        self.executable_at.saturating_add(SETTLEMENT_EXECUTE_WINDOW)
+    }
 }
 
 #[contracttype]

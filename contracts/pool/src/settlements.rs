@@ -104,8 +104,14 @@ pub(crate) fn execute(
     access::require_batch(actions.len())?;
     access::authorize(&resolver, storage::resolver(env))?;
     let mut record = proposed(env, &pid, &settlement)?;
-    if env.ledger().timestamp() < record.executable_at {
+    let now = env.ledger().timestamp();
+    if now < record.executable_at {
         return Err(PoolError::TooEarly);
+    }
+    // A settlement left unexecuted would hold the pool's SettlementPending
+    // refusals for good; after its window anyone expires it instead.
+    if now >= record.expires_at() {
+        return Err(PoolError::TooLate);
     }
     if env.crypto().sha256(&actions.clone().to_xdr(env)).to_bytes() != record.actions_hash {
         return Err(PoolError::InvalidArgument);
@@ -148,21 +154,45 @@ pub(crate) fn withdraw(
     settlement: BytesN<32>,
 ) -> Result<(), PoolError> {
     access::require_initialized(env)?;
-    let mut pool = access::pool(env, &pid)?;
+    let pool = access::pool(env, &pid)?;
     access::authorize(&resolver, storage::resolver(env))?;
-    let mut record = proposed(env, &pid, &settlement)?;
+    let record = proposed(env, &pid, &settlement)?;
 
-    record.state = SettlementState::Withdrawn;
-    storage::set_settlement(env, &pid, &settlement, &record);
-    // A cancel clears pending_settlement but leaves its settlement Proposed,
-    // for the Resolver to withdraw here.
-    if pool.pending_settlement.as_ref() == Some(&settlement) {
-        pool.pending_settlement = None;
-        storage::set_pool(env, &pid, &pool);
-    }
+    end(env, &pid, pool, &settlement, record);
     events::SettlementWithdrawn { pid, settlement }.publish(env);
     storage::extend_instance(env);
     Ok(())
+}
+
+pub(crate) fn expire(env: &Env, pid: BytesN<32>, settlement: BytesN<32>) -> Result<(), PoolError> {
+    access::require_initialized(env)?;
+    let pool = access::pool(env, &pid)?;
+    let record = proposed(env, &pid, &settlement)?;
+    if env.ledger().timestamp() < record.expires_at() {
+        return Err(PoolError::TooEarly);
+    }
+
+    end(env, &pid, pool, &settlement, record);
+    events::SettlementExpired { pid, settlement }.publish(env);
+    storage::extend_instance(env);
+    Ok(())
+}
+
+// A cancel clears pending_settlement but leaves its settlement Proposed, for
+// the Resolver to withdraw, or anyone to expire, here.
+fn end(
+    env: &Env,
+    pid: &BytesN<32>,
+    mut pool: Pool,
+    settlement: &BytesN<32>,
+    mut record: Settlement,
+) {
+    record.state = SettlementState::Withdrawn;
+    storage::set_settlement(env, pid, settlement, &record);
+    if pool.pending_settlement.as_ref() == Some(settlement) {
+        pool.pending_settlement = None;
+        storage::set_pool(env, pid, &pool);
+    }
 }
 
 fn proposed(env: &Env, pid: &BytesN<32>, settlement: &BytesN<32>) -> Result<Settlement, PoolError> {

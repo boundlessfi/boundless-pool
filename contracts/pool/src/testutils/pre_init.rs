@@ -165,6 +165,10 @@ pub fn assert_every_entrypoint_but_version_and_upgrades_needs_init(fixture: &Fix
         contract_error(client.try_withdraw_settlement(&other, &hash, &hash)),
         refused
     );
+    assert_eq!(
+        contract_error(client.try_expire_settlement(&hash, &hash)),
+        refused
+    );
     assert_eq!(contract_error(client.try_config()), refused);
     assert_eq!(contract_error(client.try_admin_pending()), refused);
     assert_eq!(contract_error(client.try_pool_key(&other, &hash)), refused);
