@@ -101,6 +101,9 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          # every release upgrades these in place, so the addresses never change
+          TESTNET_CONTRACT: CAG37NQNP6RY7X5PFTZQWAVTJN4FF4QWXZABOIL546VLGKE264GHZF6G
+          MAINNET_CONTRACT: CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ
         run: |
           cd build-amd64
           wasm=$(sed -n 's/  boundless_pool.wasm$//p' SHA256SUMS)
@@ -113,6 +116,10 @@ jobs:
 
           Built by \`scripts/reproducible-build.sh\` in run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID.
           Verify with \`gh attestation verify boundless_pool.wasm --repo $GITHUB_REPOSITORY\`.
+
+          Contracts on Stellar Expert:
+          - Testnet: [\`$TESTNET_CONTRACT\`](https://stellar.expert/explorer/testnet/contract/$TESTNET_CONTRACT), which runs the \`testnet\` feature build of this tag once it is upgraded, so its Wasm hash differs from the one above.
+          - Mainnet: [\`$MAINNET_CONTRACT\`](https://stellar.expert/explorer/public/contract/$MAINNET_CONTRACT), which runs the Wasm above once this release is upgraded there.
           EOF
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" --notes-file notes.md \
