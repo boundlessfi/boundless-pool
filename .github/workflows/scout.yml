@@ -1,0 +1,158 @@
+# Runs CoinFabrik Scout on the pool contract and uploads its report. Only
+# critical findings fail the job.
+name: Scout
+
+on:
+  push:
+    branches: [testnet, mainnet]
+  pull_request:
+    branches: [testnet, mainnet]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scout-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCOUT_VERSION: 0.3.17
+  DYLINT_LINK_VERSION: 6.4.0
+  # Head of release/0.3.17 in CoinFabrik/scout-audit; Scout builds its
+  # detectors and driver from it with this nightly
+  SCOUT_REV: 089f4a511e35188aff4b85d1ea018beab85d9f98
+  SCOUT_NIGHTLY: nightly-2025-09-18
+
+jobs:
+  scout:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # soroban-sdk's build script wants it when building for Wasm outside the Stellar CLI
+      STELLAR_CLI_VERSION: 30.0.1
+      # No telemetry or update check
+      SCOUT_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchains
+        run: |
+          rustup toolchain install 1.93.0 --profile minimal
+          rustup toolchain install "$SCOUT_NIGHTLY" --profile minimal \
+            --component rustc-dev,llvm-tools-preview --target wasm32v1-none
+
+      - name: Restore Scout
+        id: tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-scout-audit
+            ~/.cargo/bin/dylint-link
+          key: scout-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.SCOUT_VERSION }}-${{ env.DYLINT_LINK_VERSION }}
+
+      - name: Install Scout
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: |
+          cargo +1.93.0 install --locked \
+            "cargo-scout-audit@$SCOUT_VERSION" "dylint-link@$DYLINT_LINK_VERSION"
+
+      - name: Save Scout
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-scout-audit
+            ~/.cargo/bin/dylint-link
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+
+      - name: Restore the Scout build
+        id: build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/scout-audit
+            ~/.dylint_drivers
+          key: scout-build-${{ runner.os }}-${{ runner.arch }}-${{ env.SCOUT_REV }}
+
+      - name: Fetch the detectors
+        if: steps.build.outputs.cache-hit != 'true'
+        run: |
+          git init -q ~/scout-audit
+          cd ~/scout-audit
+          git fetch -q --depth 1 https://github.com/CoinFabrik/scout-audit.git "$SCOUT_REV"
+          git checkout -q FETCH_HEAD
+
+      - name: Mirror rust-clippy for dylint
+        if: steps.build.outputs.cache-hit != 'true'
+        # dylint 4.1.2 builds its driver from rust-clippy's `master`, since
+        # renamed `main`. GIT_CONFIG_* redirects only the git CLI, not Cargo.
+        run: |
+          mirror="$RUNNER_TEMP/rust-clippy.git"
+          git clone -q --bare https://github.com/rust-lang/rust-clippy.git "$mirror"
+          git -C "$mirror" branch -f master main
+          git -C "$mirror" symbolic-ref HEAD refs/heads/master
+          {
+            echo "GIT_CONFIG_COUNT=1"
+            echo "GIT_CONFIG_KEY_0=url.$mirror.insteadOf"
+            echo "GIT_CONFIG_VALUE_0=https://github.com/rust-lang/rust-clippy"
+          } >> "$GITHUB_ENV"
+
+      - name: Run Scout
+        id: scout
+        working-directory: contracts/pool
+        run: |
+          cargo scout-audit --scout-source ~/scout-audit \
+            --local-detectors ~/scout-audit/nightly --output-format md,json
+
+      - name: Trim the driver build
+        if: steps.build.outputs.cache-hit != 'true' && steps.scout.outcome == 'success'
+        # Scout rebuilds its driver only when these binaries are missing
+        run: |
+          cd ~/scout-audit/apps/cargo-scout-audit/target
+          find . -mindepth 1 -maxdepth 1 ! -name release -exec rm -rf {} +
+          find release -mindepth 1 -maxdepth 1 ! -name scout-driver ! -name detector-helper -exec rm -rf {} +
+
+      - name: Save the Scout build
+        if: steps.build.outputs.cache-hit != 'true' && steps.scout.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/scout-audit
+            ~/.dylint_drivers
+          key: ${{ steps.build.outputs.cache-primary-key }}
+
+      - name: Summarize
+        working-directory: contracts/pool
+        run: |
+          {
+            echo "### Scout $SCOUT_VERSION"
+            echo
+            echo "| Critical | Medium | Minor | Enhancement |"
+            echo "| --: | --: | --: | --: |"
+            jq -r '.summary.by_severity | "| \(.critical) | \(.medium) | \(.minor) | \(.enhancement) |"' report.json
+            echo
+            echo "The full report is in the \`scout-report\` artifact."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scout-report
+          path: |
+            contracts/pool/report.md
+            contracts/pool/report.json
+          if-no-files-found: error
+
+      - name: Fail on critical findings
+        working-directory: contracts/pool
+        run: |
+          if ! jq -e '.summary.table.rows | length > 0 and all(.cells[1].content == "Analyzed")' report.json > /dev/null; then
+            echo "::error::Scout could not analyze every crate; see the report"
+            exit 1
+          fi
+          critical=$(jq '.summary.by_severity.critical' report.json)
+          if [ "$critical" != 0 ]; then
+            echo "::error::Scout reported $critical critical findings"
+            exit 1
+          fi
