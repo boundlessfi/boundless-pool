@@ -89,6 +89,14 @@ jobs:
           cargo scout-audit --scout-source ~/scout-audit \
             --local-detectors ~/scout-audit/nightly --output-format md,json
 
+      - name: Trim the driver build
+        if: steps.detectors.outputs.cache-hit != 'true' && steps.scout.outcome == 'success'
+        # Scout rebuilds its driver only when these binaries are missing
+        run: |
+          cd ~/scout-audit/apps/cargo-scout-audit/target
+          find . -mindepth 1 -maxdepth 1 ! -name release -exec rm -rf {} +
+          find release -mindepth 1 -maxdepth 1 ! -name scout-driver ! -name detector-helper -exec rm -rf {} +
+
       - name: Save the detectors
         if: steps.detectors.outputs.cache-hit != 'true' && steps.scout.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
