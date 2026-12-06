@@ -2,20 +2,21 @@
 //! Fresh instances of earlier releases, upgraded in place to this build
 //! through their own `propose_upgrade` and `apply_upgrade`, as the testnet pool
 //! is: 3.1.0 with pools of every kind (TEST-PLAN R13), 3.2.0 with grant pools
-//! under a pending settlement (R14), and 3.2.1 with a pool at the default fee
-//! before one above it (R15).
+//! under a pending settlement (R14), 3.2.1 with a pool at the default fee
+//! before one above it (R15), and 3.3.0 with an award under a reserved id, a
+//! settlement and an admin rotation that predate 3.4.0 (R16).
 
 use std::vec::Vec as StdVec;
 
 use boundless_pool::errors::PoolError;
+use boundless_pool::limits::{DAY, MIN_TIMELOCK, SETTLEMENT_EXECUTE_WINDOW};
 use boundless_pool::testutils::fixtures::{
     contract_error, plain, windows, Fixture, DEFAULT_FEE_BPS, GOAL_BY, SETTLE_BY,
 };
 use boundless_pool::types::{
-    Award, ConfigView, Contribution, FeeMode, Ground, Pool, PoolTerms, RefundItem, Settlement,
-    SettlementAction,
+    Award, AwardItem, ConfigView, Contribution, FeeMode, Ground, GuardianPending, Pool, PoolTerms,
+    RefundItem, Settlement, SettlementAction, SettlementState,
 };
-use soroban_sdk::testutils::Ledger as _;
 use soroban_sdk::{vec, Address, BytesN, Executable, String, Vec};
 
 use crate::mainnet::{release_wasm, released_wasm, POOL_LABEL};
@@ -131,23 +132,35 @@ fn deploy(fixture: &Fixture, version: &str) {
     assert_eq!(fixture.client.version(), String::from_str(env, version));
 }
 
-/// Proposes the release through the instance's own `propose_upgrade` and
-/// applies it once the timelock has passed; returns the time it applied at.
-fn upgrade_to_release(fixture: &Fixture) -> (u64, ConfigView) {
-    let (env, client) = (&fixture.env, &fixture.client);
-    let config = client.config();
-    let release = env
+/// Proposes the release through the instance's own `propose_upgrade`.
+fn propose_release(fixture: &Fixture) -> BytesN<32> {
+    let release = fixture
+        .env
         .deployer()
         .upload_contract_wasm(release_wasm().as_slice());
-    let label = String::from_str(env, POOL_LABEL);
-    client.propose_upgrade(&fixture.admin, &release, &label);
-    env.ledger()
-        .set_timestamp(client.upgrade_proposal().unwrap().executable_at);
-    let at = fixture.now();
+    let label = String::from_str(&fixture.env, POOL_LABEL);
+    fixture
+        .client
+        .propose_upgrade(&fixture.admin, &release, &label);
+    release
+}
+
+/// Applies the proposed release once the timelock has passed.
+fn apply_release(fixture: &Fixture, release: BytesN<32>) {
+    let client = &fixture.client;
+    fixture.set_time(client.upgrade_proposal().unwrap().executable_at);
     client.apply_upgrade(&fixture.admin);
     assert_eq!(fixture.pool.executable(), Some(Executable::Wasm(release)));
-    assert_eq!(client.version(), label);
-    (at, config)
+    assert_eq!(client.version(), String::from_str(&fixture.env, POOL_LABEL));
+}
+
+/// Proposes the release and applies it once the timelock has passed; returns
+/// the time it applied at and the configuration read before.
+fn upgrade_to_release(fixture: &Fixture) -> (u64, ConfigView) {
+    let config = fixture.client.config();
+    let release = propose_release(fixture);
+    apply_release(fixture, release);
+    (fixture.now(), config)
 }
 
 #[test]
@@ -371,5 +384,124 @@ fn a_3_2_1_instance_upgrades_in_place_and_takes_a_fee_above_the_default() {
     assert_eq!(fixture.balance(&paid_at_default), 975);
     assert_eq!(fixture.balance(&paid_above), 950);
     assert_eq!(fixture.balance(&fixture.fee_account), 75);
+    fixture.assert_books();
+}
+
+#[test]
+#[ignore = "needs the release Wasm; run scripts/replay.sh"]
+fn a_3_3_0_instance_upgrades_in_place_and_takes_up_the_guardian_the_window_and_reserved_ids() {
+    let fixture = Fixture::unregistered();
+    deploy(&fixture, "3.3.0");
+    fixture.accept_fees();
+    let client = &fixture.client;
+    let owner = fixture.holder(2_000);
+    let pid = fixture.create(&owner, &fixture.terms());
+    fixture.fund(&pid, &owner, 1_000);
+    // 3.3.0 lets the owner award under an id whose first byte is 0xFF.
+    let early = AwardItem {
+        award: fixture.settlement_award_id(),
+        ..fixture.item(&fixture.holder(0), 100)
+    };
+    fixture.award(&owner, &pid, [early.clone()]);
+    fixture.set_time(SETTLE_BY + windows().settle_grace);
+    let actions = fixture.actions([SettlementAction::Award(
+        fixture.award_id(),
+        plain(&fixture.holder(0)),
+        100,
+    )]);
+    let settlement = fixture.propose_settlement(&pid, &Ground::Overdue, &actions);
+    let release = propose_release(&fixture);
+    // A rotation proposed under 3.3.0, a day before the upgrade applies.
+    fixture.advance(MIN_TIMELOCK - DAY);
+    let admin = fixture.account();
+    client.propose_admin(&fixture.admin, &admin);
+    let before = (
+        client.get_pool(&pid),
+        client.get_award(&pid, &early.award),
+        client.get_settlement(&pid, &settlement),
+        client.admin_pending(),
+        client.config(),
+        fixture.balance(&fixture.pool),
+    );
+
+    apply_release(&fixture, release);
+
+    let after = (
+        client.get_pool(&pid),
+        client.get_award(&pid, &early.award),
+        client.get_settlement(&pid, &settlement),
+        client.admin_pending(),
+        client.config(),
+        fixture.balance(&fixture.pool),
+    );
+    assert_eq!(after, before);
+    fixture.assert_books();
+    // The rotation has no earliest acceptance written, so it is taken as
+    // 3.3.0 proposed it.
+    client.accept_admin(&admin);
+    assert_eq!(client.config().admin, admin);
+
+    // Award ids whose first byte is 0xFF are left to settlements; the award
+    // 3.3.0 made under one stays and pays. With the settlement pending, an
+    // award is paid at once.
+    let refused = AwardItem {
+        award: fixture.settlement_award_id(),
+        ..fixture.paid_item(&fixture.holder(0), 100)
+    };
+    assert_eq!(
+        contract_error(client.try_award(&owner, &pid, &fixture.batch([refused]))),
+        PoolError::InvalidArgument
+    );
+    fixture.award(&owner, &pid, [fixture.paid_item(&fixture.holder(0), 100)]);
+    client.release(&owner, &pid, &early.award, &fixture.hash(), &100, &0);
+
+    // The settlement 3.3.0 proposed runs out 30 days after its notice ended;
+    // then anyone expires it, and the owner may withdraw again.
+    let expires_at = client
+        .get_settlement(&pid, &settlement)
+        .unwrap()
+        .executable_at
+        + SETTLEMENT_EXECUTE_WINDOW;
+    fixture.set_time(expires_at);
+    assert_eq!(
+        contract_error(client.try_execute_settlement(
+            &fixture.resolver,
+            &pid,
+            &settlement,
+            &actions
+        )),
+        PoolError::TooLate
+    );
+    client.expire_settlement(&pid, &settlement);
+    assert_eq!(
+        client.get_settlement(&pid, &settlement).unwrap().state,
+        SettlementState::Withdrawn
+    );
+    assert_eq!(client.get_pool(&pid).unwrap().pending_settlement, None);
+    client.withdraw(&pid, &100);
+
+    // A guardian takes effect one timelock after the new admin proposes it,
+    // and can then cancel the upgrade the admin proposes.
+    let guardian = fixture.account();
+    client.propose_guardian(&admin, &guardian);
+    let effective_at = fixture.now() + MIN_TIMELOCK;
+    assert_eq!(
+        client.guardian_pending(),
+        Some(GuardianPending {
+            guardian: guardian.clone(),
+            effective_at,
+        })
+    );
+    client.propose_upgrade(&admin, &fixture.hash(), &fixture.text("next"));
+    fixture.set_time(effective_at - 1);
+    assert_eq!(client.guardian(), None);
+    assert_eq!(
+        contract_error(client.try_guardian_cancel_upgrade(&guardian)),
+        PoolError::Unauthorized
+    );
+    fixture.set_time(effective_at);
+    assert_eq!(client.guardian(), Some(guardian.clone()));
+    client.guardian_cancel_upgrade(&guardian);
+    assert_eq!(client.upgrade_proposal(), None);
     fixture.assert_books();
 }
