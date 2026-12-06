@@ -458,7 +458,7 @@ Each entrypoint lists the checks it runs, by these names, in this order, before 
 | open: the pool is Open | `WrongState` |
 | live: `now < long_stop(pool)` | `TooLate` |
 
-"No settlement pending" means `pool.pending_settlement` is None; it fails with `SettlementPending`. Batch length outside 1 to 20 fails with `BatchSize`.
+"No settlement pending" means `pool.pending_settlement` is None; it fails with `SettlementPending`. Batch length outside 1 to `MAX_BATCH` (18) fails with `BatchSize`.
 
 ### 8.2 Pools and funding
 
@@ -860,7 +860,7 @@ Every event is published by the pool contract. Its topics are a vector: the even
 The data takes one of two formats, given per event:
 
 - map: an `ScMap` from each field's name, a `Symbol`, to its value. Every listed field is always present, and an `Option` that is None is written as `Void`; the two events with an `Option` field are declared non-sparse, since SDK 30 otherwise leaves a None field out. An event with no fields has an empty map.
-- vec: an `ScVec` of the values in the order listed, None written as `Void`. The payout events and `refunded` use it, since a batch carries up to 20 of them.
+- vec: an `ScVec` of the values in the order listed, None written as `Void`. The payout events and `refunded` use it, since a batch carries up to `MAX_BATCH` (18) of them.
 
 Values are encoded as `#[contracttype]` encodes them: `PoolTerms` as a map of its fields; `CancelReason` and `Ground` as a vector of the variant's name and then its values, so `CancelReason::Owner` is `[Owner]` and `Ground::Disputed(award, release)` is `[Disputed, award, release]`.
 
@@ -1027,7 +1027,7 @@ A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the 
 | 4 | `Unauthorized` | the role argument is not the role in force, or the path needs an authorizer the call lacks, such as a muxed recipient's request |
 | 5 | `InvalidAmount` | an amount at most 0, or arithmetic overflow |
 | 6 | `InvalidArgument` | a bad date, flag, combination or hash, an award id reserved for settlements, or a role address another of the admin, the Resolver and the guardian holds or is changing to |
-| 7 | `BatchSize` | 0 items or more than 20 |
+| 7 | `BatchSize` | 0 items or more than `MAX_BATCH` (18) |
 | 8 | `AlreadyExists` | the id is taken |
 | 9 | `NotFound` | no such pool, award, contribution, entry or settlement |
 | 10 | `EntriesPaused` | blocked by the pause |
