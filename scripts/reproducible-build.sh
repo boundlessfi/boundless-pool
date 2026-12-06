@@ -17,7 +17,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-docker build --quiet --platform "$platform" --build-arg "BASE=$base" --tag "$image" - >/dev/null <<'DOCKERFILE'
+docker build --quiet --platform "$platform" --build-arg "BASE=$base" --tag "$image" -f - "$repo/scripts" >/dev/null <<'DOCKERFILE'
 ARG BASE
 FROM docker.io/library/rust:1.93.0-slim-bookworm@${BASE}
 RUN apt-get update \
@@ -26,6 +26,9 @@ RUN apt-get update \
  && rustup target add wasm32v1-none \
  && cargo install --locked --jobs 2 stellar-cli --version 30.0.1 \
  && rm -rf /usr/local/cargo/registry
+# the same Wasm on amd64 and arm64, see scripts/rustc-wrapper.sh
+COPY rustc-wrapper.sh /usr/local/bin/rustc-wrapper
+ENV RUSTC_WRAPPER=/usr/local/bin/rustc-wrapper
 WORKDIR /source
 ENTRYPOINT ["stellar"]
 DOCKERFILE

@@ -1,0 +1,78 @@
+# Builds the Wasm with scripts/reproducible-build.sh on amd64 and arm64 and
+# fails when the two hashes differ. Runs when the build inputs change, so a
+# change that makes the Wasm depend on the build host is caught before a release.
+name: Reproducible
+
+on:
+  pull_request:
+    paths:
+      - scripts/reproducible-build.sh
+      - scripts/rustc-wrapper.sh
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - .github/workflows/reproducible.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: reproducible-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build on ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    outputs:
+      amd64: ${{ steps.hash.outputs.amd64 }}
+      arm64: ${{ steps.hash.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build in the pinned image
+        env:
+          BUILD_PLATFORM: linux/${{ matrix.arch }}
+        run: scripts/reproducible-build.sh HEAD
+
+      - name: Record the hash
+        id: hash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          wasm=$(sha256sum target/reproducible/boundless_pool.wasm | cut -d ' ' -f 1)
+          echo "$ARCH $wasm"
+          echo "$ARCH=$wasm" >> "$GITHUB_OUTPUT"
+
+  compare:
+    name: Same Wasm on both
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Compare the hashes
+        env:
+          AMD64: ${{ needs.build.outputs.amd64 }}
+          ARM64: ${{ needs.build.outputs.arm64 }}
+        run: |
+          {
+            echo "| Architecture | Wasm sha256 |"
+            echo "|---|---|"
+            echo "| amd64 | \`$AMD64\` |"
+            echo "| arm64 | \`$ARM64\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "$AMD64" ] || [ "$AMD64" != "$ARM64" ]; then
+            echo "::error::amd64 built $AMD64, arm64 built $ARM64"
+            exit 1
+          fi
