@@ -4,7 +4,9 @@ use soroban_sdk::{Address, BytesN, ContractExecutable, Env, String};
 use crate::access;
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::{MAX_TIMELOCK, MIN_TIMELOCK, PRE_INIT_TIMELOCK, UPGRADE_APPLY_WINDOW};
+use crate::limits::{
+    EVENTS_V1_8_0_WASM_HASH, MAX_TIMELOCK, MIN_TIMELOCK, PRE_INIT_TIMELOCK, UPGRADE_APPLY_WINDOW,
+};
 use crate::stop;
 use crate::storage;
 use crate::types::{TimelockChange, UpgradeProposal};
@@ -26,6 +28,15 @@ pub(crate) fn timelock_in_force(env: &Env) -> Result<u64, PoolError> {
     }
 }
 
+// 1.8.0 can't see pool v1's entries, so after the first fund going back to it
+// would leave the pools' money where neither version pays it out.
+fn require_no_rollback(env: &Env, wasm_hash: &BytesN<32>) -> Result<(), PoolError> {
+    if storage::funded(env) && wasm_hash.to_array() == EVENTS_V1_8_0_WASM_HASH {
+        return Err(PoolError::UpgradeNotAllowed);
+    }
+    Ok(())
+}
+
 pub(crate) fn propose(
     env: &Env,
     admin: Address,
@@ -36,6 +47,7 @@ pub(crate) fn propose(
     if storage::upgrades_renounced(env) || storage::upgrade_proposal(env).is_some() {
         return Err(PoolError::UpgradeNotAllowed);
     }
+    require_no_rollback(env, &wasm_hash)?;
     if version.is_empty() {
         return Err(PoolError::InvalidArgument);
     }
@@ -79,6 +91,7 @@ pub(crate) fn cancel(env: &Env, admin: Address) -> Result<(), PoolError> {
 pub(crate) fn apply(env: &Env, admin: Address) -> Result<(), PoolError> {
     access::authorize_admin(env, &admin)?;
     let proposal = storage::upgrade_proposal(env).ok_or(PoolError::UpgradeNotAllowed)?;
+    require_no_rollback(env, &proposal.wasm_hash)?;
     let now = env.ledger().timestamp();
     if now < proposal.executable_at {
         return Err(PoolError::TooEarly);

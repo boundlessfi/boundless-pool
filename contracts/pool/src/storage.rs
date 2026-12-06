@@ -28,6 +28,8 @@ pub enum PoolKey {
     TimelockPending,
     UpgradeProposal,
     UpgradesRenounced,
+    // Set by the first fund, and never removed.
+    Funded,
     Token(Address),
     FeeOwed(Address),
     FeeGrant(BytesN<32>),
@@ -218,6 +220,14 @@ pub(crate) fn upgrades_renounced(env: &Env) -> bool {
 
 pub(crate) fn set_upgrades_renounced(env: &Env) {
     set_instance(env, &PoolKey::UpgradesRenounced, &true);
+}
+
+pub(crate) fn funded(env: &Env) -> bool {
+    get_instance(env, &PoolKey::Funded).unwrap_or(false)
+}
+
+pub(crate) fn set_funded(env: &Env) {
+    set_instance(env, &PoolKey::Funded, &true);
 }
 
 pub(crate) fn token(env: &Env, token: &Address) -> Option<TokenInfo> {
