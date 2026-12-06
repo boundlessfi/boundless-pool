@@ -40,7 +40,7 @@ It ships as an upgrade of the deployed events contract at `CCFVEGOQJEM47LRAJU2LH
 Non-goals:
 
 - No program shape on chain: no pillar, no release kind, no winner positions, no milestone list, no submission, judging or application dates.
-- No reputation and no calls to the profile contract. The only cross-contract calls are to registered tokens.
+- No reputation and no calls to the profile contract. The only cross-contract calls are to tokens: registered ones, and the Stellar Asset Contract being registered, whose `name()` registration reads.
 - No manager handoff and no validator propose and accept.
 - No 1.8.0 code: no migration entrypoints, no `OpSeen`, no temporary storage, and no reading of 1.8.0's events or contributors.
 - No rosters, index lists or global counters. The contract never enumerates; the off-chain indexer does.
@@ -376,7 +376,7 @@ Destinations are `MuxedAddress`: G, M, C and W (W is a muxed contract address, n
 | `manager` | Option of Address | G, C | exists; not the owner; not the contract |
 | admin, Resolver, fee authority | Address | G, C | exists when set; the Resolver differs from the admin |
 | fee account | Address | G, C | exists; not the contract or a SAC; not the issuer of a token registered at init or by `add_token` |
-| `token` | Address | C | a Stellar Asset Contract (`executable()` is `StellarAsset`), at registration |
+| `token` | Address | C | a Stellar Asset Contract (`executable()` is `StellarAsset`) whose `name()` gives the issuer passed with it, at registration |
 
 The contract keeps no token list, so `set_fee_account` can't check the new account against the issuers of tokens already registered; the platform does. A miss burns fees, never pool money.
 
@@ -751,7 +751,7 @@ A role argument that isn't the stored role fails `Unauthorized`; any other breac
 
 **`set_resolver(admin, resolver)`** [admin]. Exists; differs from the admin. Event `resolver_set`.
 
-**`add_token(admin, token, issuer: Option<Address>)`** [admin]. `token` is a SAC and not registered (`AlreadyExists`); `issuer` is None exactly when `token` is the native asset's SAC, whose address the contract derives from the network; the issuer is not the fee account. Event `token_added`.
+**`add_token(admin, token, issuer: Option<Address>)`** [admin]. `token` is a SAC and not registered (`AlreadyExists`); `issuer` is None exactly when `token` is the native asset's SAC, whose address the contract derives from the network; the issuer is not the fee account; the SAC's `name()` gives the same issuer: `native` when `issuer` is None, else `CODE:ISSUER` with `ISSUER` the strkey of `issuer`. The name is read only once `token` is known to be a SAC, so no other contract's code runs. Event `token_added`.
 
 **`remove_token(admin, token)`** [admin]. Registered (`TokenNotSupported`). Removes `Token(token)`: new pools can't use it, and live pools keep the issuer they copied at create. Event `token_removed`.
 
@@ -918,7 +918,7 @@ For a pool, its liability is what the contract owes on its behalf: while Open, `
 18. Every entrypoint requires at most one authorization.
 19. Every payout of an award emits exactly one payout event with `to` and `to_muxed_id`.
 20. Pool v1 writes no 1.8.0 or 2.1.0 key except `Admin`, reads none except `Admin` and the presence of `Version`, and emits none of 1.8.0's topics.
-21. Pool v1 calls no contract other than registered tokens.
+21. Pool v1 calls no contract other than registered tokens, and the Stellar Asset Contract being registered, for its `name()`.
 22. An upgrade installs only a Wasm hash, only through the admin, only from `executable_at` to `expires_at`; propose and apply work before init; nothing can be proposed after renounce.
 23. A payout tries no transfer to a recipient whose base address the token says can't hold it (`authorized` is not `Ok(true)`); it holds the net amount instead. Only a refusal `authorized` can't report, a trustline limit, reaches a failed transfer.
 24. A `withdraw` never leaves `unallocated` below `backer_funded`: it takes only money the owner funded and nobody was awarded, so a cancel right after it refunds every open backer contribution in full.
@@ -1018,7 +1018,7 @@ The sections above cite these by id. Decided ones are applied where noted; open 
 - Q12, open. Should the contract keep a per-token liability total, so it can check invariant 8 and a zero-liability sunset itself? That is one more write per money call.
 - Q13, open. Mainnet USDC is revocable without clawback, so an issuer can deauthorize a C payee and its payment is held. How do explorers show C balances?
 - Q14, open. Should an org be able to award itself on an unlocked grant pool? This version refuses it (refused-list rule 6).
-- Q15, open. `add_token` trusts the issuer the admin passes. Should it check it against the SAC's `name()`?
+- Q15, **decided: yes.** Applied in sections 6 and 8.6. `add_token` and init read the SAC's `name()`, `CODE:ISSUER` for an issued asset and `native` for XLM, and refuse an issuer it doesn't give (`InvalidArgument`), so a mistyped issuer can't reach `Token(token)` and from there the refused-payee, owner and fee account checks of every pool in that token (section 15, item 40).
 - Q16, open. Once OpenZeppelin's upgradeable and pausable modules have a release on SDK 30, should a later version adopt them?
 - Q17, open. A discount is a grant the fee authority signs first and the owner's `create_pool` consumes (section 15, item 4). The alternative is the fee authority signing `create_pool` itself, which leaves the owner's signature off the rules it agrees to.
 - Q18, open. A transfer the token refuses still under-declares write bytes when nothing else in the transaction writes the pool's balance (section 9): a payout to a G at its trustline limit, a `refund` batch in which every transfer fails, the owner residual of a `cancel` the owner can't take, and a fee the fee account can't take on a payout that is itself held. 3.1.0 removes only the payout cases `authorized` can see. Should callers add the pool's balance entry to the declared write bytes when simulation shows a refused transfer, or should the contract ask `authorized` on those paths too?
@@ -1066,6 +1066,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 37. `create_pool` refuses a `settle_by` more than `SETTLE_BY_MAX_AHEAD`, 3 years, ahead (`InvalidArgument`). Every deadline of a pool counts from `settle_by`, so without a bound an owner could create a pool whose long stop saturates at the largest `u64` and never comes. With item 36, a new pool's latest long stop is 2,190 days after its creation, and no sum of its times saturates. A later version can change the bound for new pools only, as with the window bounds (Q5).
 38. A settlement executes only within `SETTLEMENT_EXECUTE_WINDOW`, 30 days after its notice ends, and from then anyone can mark it Withdrawn with `expire_settlement`. A Proposed settlement holds its pool's `SettlementPending` refusals (`raise`, `schedule`, an `award` not paid at once, `withdraw`, a decline, a second proposal), so without the window the Resolver could leave a proposal in place, by choice or by losing its key, and block those calls until the long stop, then execute months later against a pool the owner had since changed. The window is computed from the stored `executable_at`, so `Settlement` keeps its shape, and a settlement proposed under an earlier version has the same window: one whose window has passed when this version is applied can't execute, and anyone may expire it at once. A pause or a stop doesn't lengthen the window; a settlement it outlasts is proposed again, with a new notice. `expire_settlement` needs no signature and moves no money, so like `withdraw_settlement` it runs during a pause and a stop and on a Cancelled pool, where a cancel left its settlement Proposed.
 39. A fee added to `FeeOwed` emits `fee_deferred { token, amount }`. Before, a deferral showed only as a fee in `funded` or a payout event with no matching transfer, so an indexer had to infer it, and `FeeOwed` changed with no event of its own. Now `FeeOwed(token)` is the sum of `fee_deferred` amounts since the last `fees_swept`. The topic is the token, as in `fees_swept`, because `FeeOwed` is kept per token, not per pool; the pool and step are those of the `funded` or payout event that follows it in the same call.
+40. Registration checks the issuer the admin passes against the SAC's `name()`, rather than trusting it (Q15). The registered issuer decides three checks: no pool owner may be it, the fee account may not be it at registration, and every pool in the token copies it at create and refuses it as a payee, since a SAC transfer to the issuer burns the money while `try_transfer` still returns Ok (section 6, rule 3). A wrong issuer would leave the real one open to an award whose payout is burned, and a live pool keeps its copy for good (item 18). The host builds a SAC's name from its asset, so the name is the authority on the issuer. It is read only after `executable()` shows a SAC, so the only code a registration runs is the host's token code (invariant 21). The address check for the native SAC stays as it was.
 
 ## 16. Appendix: 1.8.0 key names and event topics
 

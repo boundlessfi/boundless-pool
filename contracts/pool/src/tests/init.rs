@@ -270,6 +270,20 @@ fn init_refuses_invalid_token_registrations() {
     );
     assert_eq!(
         refusal(|fixture, config| config.tokens.push_back(registration(
+            fixture.issued_token().address(),
+            Some(account(&fixture.env))
+        ))),
+        PoolError::InvalidArgument
+    );
+    assert_eq!(
+        refusal(|fixture, config| config.tokens.push_back(registration(
+            fixture.issued_token().address(),
+            Some(fixture.usdc_issuer())
+        ))),
+        PoolError::InvalidArgument
+    );
+    assert_eq!(
+        refusal(|fixture, config| config.tokens.push_back(registration(
             fixture.usdc.address(),
             Some(fixture.usdc_issuer())
         ))),

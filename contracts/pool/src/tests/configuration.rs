@@ -484,6 +484,48 @@ fn token_registration_refusals() {
 }
 
 #[test]
+fn a_token_is_registered_only_with_the_issuer_its_name_gives() {
+    let fixture = Fixture::deployed();
+    let issuer = fixture.account();
+    let token = fixture.asset_contract("ABCDEFGHIJKL", &issuer);
+    let add = |token: &Address, issuer: Option<Address>| {
+        contract_error(fixture.client.try_add_token(&fixture.admin, token, &issuer))
+    };
+
+    assert_eq!(
+        add(&token, Some(fixture.account())),
+        PoolError::InvalidArgument
+    );
+    assert_eq!(
+        add(&token, Some(fixture.usdc_issuer())),
+        PoolError::InvalidArgument
+    );
+    assert_eq!(fixture.client.token_info(&token), None);
+    fixture
+        .client
+        .add_token(&fixture.admin, &token, &Some(issuer.clone()));
+    assert_eq!(
+        fixture.client.token_info(&token),
+        Some(TokenInfo {
+            issuer: Some(issuer.clone())
+        })
+    );
+
+    fixture.client.remove_token(&fixture.admin, &fixture.native);
+    assert_eq!(
+        add(&fixture.native, Some(issuer)),
+        PoolError::InvalidArgument
+    );
+    fixture
+        .client
+        .add_token(&fixture.admin, &fixture.native, &None);
+    assert_eq!(
+        fixture.client.token_info(&fixture.native),
+        Some(TokenInfo { issuer: None })
+    );
+}
+
+#[test]
 fn tokens_can_be_removed() {
     let fixture = Fixture::deployed();
     let usdc = fixture.usdc.address();
