@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. This contract holds funds, so every change is held to the specification and the test plan.
+Thanks for helping. This contract holds funds, so every change is held to the specification and the test plan. Everyone who takes part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Before you start
 
