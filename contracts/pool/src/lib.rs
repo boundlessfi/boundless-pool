@@ -56,8 +56,18 @@ contractmeta!(
     val = "github:boundlessfi/boundless-pool"
 );
 contractmeta!(key = "home_domain", val = "boundlessfi.xyz");
-// SEP-58: the flags a verifier passes to `stellar contract build`.
+// SEP-58: the flags a verifier passes to `stellar contract build`, one per
+// `bldopt` entry.
 contractmeta!(key = "bldopt", val = "--locked");
+
+// A testnet build says so, and how to rebuild it, so it can't pass for the
+// mainnet Wasm. The mainnet build's meta is unchanged. Its own module, since
+// the macro names an entry after its key and `bldopt` appears twice.
+#[cfg(feature = "testnet")]
+mod testnet_meta {
+    soroban_sdk::contractmeta!(key = "bldopt", val = "--features=testnet");
+    soroban_sdk::contractmeta!(key = "network", val = "testnet");
+}
 
 #[contract]
 pub struct PoolContract;
