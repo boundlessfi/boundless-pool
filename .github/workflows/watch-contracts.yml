@@ -1,0 +1,134 @@
+# Posts to the staff Discord's #releases channel when the testnet or mainnet pool
+# contract starts running a different Wasm. The last hash seen is kept in the
+# Actions cache; the first sighting is only recorded. A manual run posts what each
+# contract runs now, marked as a test. GitHub pauses schedules in a public repo
+# after 60 days without commits; re-enable the workflow if that happens.
+name: Watch contracts
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: watch-contracts
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    name: Watch ${{ matrix.network }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - network: testnet
+            explorer: testnet
+            contract: CAG37NQNP6RY7X5PFTZQWAVTJN4FF4QWXZABOIL546VLGKE264GHZF6G
+            rpc: https://soroban-testnet.stellar.org
+          - network: mainnet
+            explorer: public
+            contract: CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ
+            rpc: https://rpc.lightsail.network https://mainnet.sorobanrpc.com
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the Wasm hash on chain
+        id: chain
+        env:
+          CONTRACT: ${{ matrix.contract }}
+          RPC: ${{ matrix.rpc }}
+        run: |
+          # shellcheck disable=SC2086 # RPC is a list of URLs
+          hash=$(python3 -I scripts/contract-wasm-hash.py "$CONTRACT" $RPC)
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the last hash seen
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .seen
+          key: pool-wasm-${{ matrix.network }}-${{ github.run_id }}
+          restore-keys: pool-wasm-${{ matrix.network }}-
+
+      - name: Post a change
+        id: post
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WEBHOOK: ${{ secrets.DISCORD_RELEASES_WEBHOOK }}
+          TEST: ${{ github.event_name == 'workflow_dispatch' }}
+          NETWORK: ${{ matrix.network }}
+          EXPLORER: ${{ matrix.explorer }}
+          CONTRACT: ${{ matrix.contract }}
+          HASH: ${{ steps.chain.outputs.hash }}
+        run: |
+          previous=$(cat .seen/hash 2>/dev/null || true)
+          if [ "$previous" != "$HASH" ]; then
+            echo "record=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$TEST" != true ] && { [ -z "$previous" ] || [ "$previous" = "$HASH" ]; }; then
+            echo "$NETWORK runs $HASH${previous:+ (unchanged)}"
+            exit 0
+          fi
+          if [[ ! $WEBHOOK =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::DISCORD_RELEASES_WEBHOOK is missing or not a Discord webhook URL"
+            exit 1
+          fi
+
+          release=""
+          if [ "$NETWORK" = mainnet ]; then
+            for tag in $(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName --jq '.[].tagName'); do
+              if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --output - \
+                | grep -qx "$HASH  boundless_pool.wasm"; then
+                release=$tag
+                break
+              fi
+            done
+          fi
+
+          jq -n --arg network "$NETWORK" --arg explorer "$EXPLORER" --arg contract "$CONTRACT" \
+            --arg hash "$HASH" --arg previous "$previous" --arg release "$release" --arg test "$TEST" \
+            --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" '
+            ($test == "true") as $test
+            | ($previous != "" and $previous != $hash) as $changed
+            | {
+                allowed_mentions: { parse: [] },
+                embeds: [{
+                  title: ((if $test then "Test: " else "" end)
+                    + (if $changed then "Pool upgraded on \($network)" else "Pool on \($network)" end)),
+                  url: "https://stellar.expert/explorer/\($explorer)/contract/\($contract)",
+                  color: (if $test then 9807270 else 3075498 end),
+                  description: ([
+                    (if $changed then "Was `\($previous)`" else empty end),
+                    "\(if $changed then "Now" else "Runs" end) `\($hash)`",
+                    (if $network == "mainnet" then
+                       (if $release != "" then "This is the Wasm of [\($release)](\($repo)/releases/tag/\($release))."
+                        else "No boundless-pool release has this Wasm." end)
+                     else "Testnet runs the testnet build of a release, which no release lists." end)
+                  ] | join("\n"))
+                } + (if $test then { footer: { text: "Test post from a manual run." } } else {} end)]
+              }' > payload.json
+
+          posted=$(curl -fsS --retry 3 -H 'Content-Type: application/json' \
+            --data @payload.json "$WEBHOOK?wait=true")
+          echo "posted $NETWORK to Discord as message $(jq -r .id <<<"$posted")"
+
+      - name: Record the hash
+        if: steps.post.outputs.record == 'true'
+        run: |
+          mkdir -p .seen
+          echo "$HASH" > .seen/hash
+        env:
+          HASH: ${{ steps.chain.outputs.hash }}
+
+      - name: Save the hash
+        if: steps.post.outputs.record == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .seen
+          key: pool-wasm-${{ matrix.network }}-${{ github.run_id }}
