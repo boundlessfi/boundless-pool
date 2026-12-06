@@ -4,7 +4,14 @@ use crate::events;
 use crate::fees::fee_on;
 use crate::limits::{DAY, MAX_FEE_BPS, STOP_MAX};
 use crate::testutils::fixtures::{contract_error, Fixture, DEFAULT_FEE_BPS, START};
-use crate::types::{FeeMode, PoolTerms};
+use crate::types::{AwardItem, FeeMode, PoolTerms};
+
+fn fee_deferred(fixture: &Fixture, amount: i128) -> events::FeeDeferred {
+    events::FeeDeferred {
+        token: fixture.usdc.address(),
+        amount,
+    }
+}
 
 #[test]
 fn the_fee_is_the_floor_of_the_amount_times_the_rate() {
@@ -190,6 +197,107 @@ fn a_fee_the_fee_account_cannot_take_is_owed_then_swept() {
         contract_error(fixture.client.try_sweep_fees(&usdc)),
         PoolError::WrongState
     );
+}
+
+#[test]
+fn a_fee_added_to_fee_owed_emits_fee_deferred_before_the_funding() {
+    let fixture = Fixture::unpaused();
+    let usdc = fixture.usdc.address();
+    let pid = fixture.create(&fixture.account(), &fixture.terms());
+    let backer = fixture.holder(1_025);
+    let contribution = fixture.hash();
+
+    fixture.client.fund(&pid, &contribution, &backer, &1_000);
+    fixture.track_contribution(&pid, &backer, &contribution);
+
+    assert_eq!(
+        fixture.emitted(),
+        [
+            fixture.event(fee_deferred(&fixture, 25)),
+            fixture.event(events::Funded {
+                pid,
+                from: backer,
+                contribution,
+                amount: 1_000,
+                fee: 25,
+            }),
+        ]
+    );
+    assert_eq!(fixture.client.fee_owed(&usdc), 25);
+    fixture.assert_books();
+}
+
+#[test]
+fn a_payout_fee_added_to_fee_owed_emits_fee_deferred_before_the_payout() {
+    let fixture = Fixture::unpaused();
+    let owner = fixture.holder(1_000);
+    let terms = PoolTerms {
+        fee_mode: FeeMode::FromRelease,
+        ..fixture.terms()
+    };
+    let pid = fixture.create(&owner, &terms);
+    fixture.fund(&pid, &owner, 1_000);
+    let winner = fixture.holder(0);
+    let unreachable = fixture.account();
+    let paid = fixture.paid_item(&winner, 400);
+    let held = fixture.paid_item(&unreachable, 600);
+
+    fixture.award(&owner, &pid, [paid.clone(), held.clone()]);
+
+    let awarded = |item: &AwardItem, fee: i128, paid: i128| events::Awarded {
+        pid: pid.clone(),
+        award: item.award.clone(),
+        to: item.recipient.address(),
+        to_muxed_id: None,
+        amount: item.amount,
+        released: item.amount,
+        fee,
+        paid,
+    };
+    assert_eq!(
+        fixture.emitted(),
+        [
+            fixture.event(fee_deferred(&fixture, 10)),
+            fixture.event(awarded(&paid, 10, 390)),
+            fixture.event(fee_deferred(&fixture, 15)),
+            fixture.event(events::PaymentDeferred {
+                pid: pid.clone(),
+                award: held.award.clone(),
+                held: 585,
+            }),
+            fixture.event(awarded(&held, 15, 0)),
+        ]
+    );
+    assert_eq!(fixture.client.fee_owed(&fixture.usdc.address()), 25);
+    assert_eq!(fixture.balance(&winner), 390);
+    fixture.assert_books();
+}
+
+#[test]
+fn fee_deferred_is_emitted_only_when_a_fee_is_owed() {
+    let fixture = Fixture::unpaused();
+    let usdc = fixture.usdc.address();
+    let pid = fixture.create(&fixture.account(), &fixture.terms());
+    let backer = fixture.holder(2_000);
+
+    fixture.fund(&pid, &backer, 39);
+    assert_eq!(fixture.emitted().events().len(), 1);
+    assert_eq!(fixture.client.fee_owed(&usdc), 0);
+
+    fixture.accept_fees();
+    fixture.fund(&pid, &backer, 1_000);
+    assert_eq!(fixture.emitted().events().len(), 1);
+    assert_eq!(fixture.balance(&fixture.fee_account), 25);
+    assert_eq!(fixture.client.fee_owed(&usdc), 0);
+
+    fixture.deauthorize(&fixture.fee_account);
+    fixture.fund(&pid, &backer, 400);
+    assert_eq!(
+        fixture.emitted().events()[0],
+        fixture.event(fee_deferred(&fixture, 10))
+    );
+    assert_eq!(fixture.client.fee_owed(&usdc), 10);
+    fixture.assert_books();
 }
 
 #[test]

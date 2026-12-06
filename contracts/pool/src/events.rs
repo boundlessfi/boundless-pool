@@ -135,6 +135,13 @@ pub struct FeesSwept {
 }
 
 #[contractevent]
+pub struct FeeDeferred {
+    #[topic]
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
 pub struct SettleByExtended {
     #[topic]
     pub pid: BytesN<32>,

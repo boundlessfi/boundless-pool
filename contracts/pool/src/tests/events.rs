@@ -238,6 +238,40 @@ fn a_paid_award_costs_its_measured_event_bytes() {
     );
 }
 
+// The event bytes of one award paid at once in a FromRelease pool whose fee
+// account can't take the fee, so the fee is deferred.
+fn deferred_fee_award(recipient: fn(&Fixture) -> MuxedAddress) -> u32 {
+    let fixture = Fixture::unpaused();
+    let terms = PoolTerms {
+        fee_mode: FeeMode::FromRelease,
+        ..fixture.terms()
+    };
+    let owner = fixture.holder(1_000);
+    let pid = fixture.create(&owner, &terms);
+    fixture.fund(&pid, &owner, 1_000);
+    let item = AwardItem {
+        pay_now: true,
+        ..fixture.item_to(&recipient(&fixture), 1_000)
+    };
+    fixture.client.award(&owner, &pid, &fixture.batch([item]));
+    let bytes = event_bytes(&fixture);
+    assert_eq!(fixture.client.fee_owed(&fixture.usdc.address()), 25);
+    bytes
+}
+
+#[test]
+fn a_deferred_fee_costs_less_than_the_fee_transfer_it_replaces() {
+    let recipients = [g, c, m, w];
+    let paid = recipients.map(|recipient| paid_batch(FeeMode::FromRelease, 1, recipient, false));
+
+    let deferred = recipients.map(deferred_fee_award);
+
+    assert_eq!(deferred, [688, 680, 756, 748]);
+    for (deferred, paid) in deferred.iter().zip(paid) {
+        assert_eq!(paid - deferred, 80);
+    }
+}
+
 fn funded_prize_pool() -> (Fixture, PoolTerms, BytesN<32>, Address) {
     let (fixture, terms) = prize_pool(FeeMode::FromRelease);
     let owner = fixture.holder(10_000);
