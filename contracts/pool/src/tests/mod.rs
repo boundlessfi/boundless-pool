@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 mod address;
+mod archival;
 mod awards;
 mod cancel;
 mod configuration;
