@@ -131,8 +131,8 @@ pub struct Pool {
 impl Pool {
     #[must_use]
     pub fn long_stop(&self) -> u64 {
-        // Saturates: the Resolver may set any settle_by, and the deadline must
-        // always compute.
+        // Saturates: a pool from before 3.4.0 may hold any settle_by, and the
+        // deadline must always compute.
         self.settle_by.saturating_add(self.windows.long_stop)
     }
 

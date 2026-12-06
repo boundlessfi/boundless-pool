@@ -95,6 +95,7 @@ Idempotency comes from state: a repeated create returns `AlreadyExists`, and a r
 | `UPGRADE_APPLY_WINDOW` | 30 days after `executable_at` |
 | `ADMIN_PENDING_WINDOW` | 7 days |
 | `FEE_GRANT_MAX` | 30 days |
+| `RESOLVER_SETTLE_EXTENSION_MAX` | 365 days past `settle_by_original`, the cap on the Resolver's `extend_settle_by` |
 
 `STOP_INCIDENT_MAX` is gone (Q6): a renewal is bounded by the pending proposal instead (section 8.6).
 
@@ -123,7 +124,7 @@ For a pool `p`:
 - `goal_missed(p)`: a goal pool, `now >= p.goal_by` and not `goal_met(p)`
 - `overdue(p)`: `now >= p.settle_by + p.windows.settle_grace`, and `unallocated(p) > 0` or `p.allocated > p.released`
 
-Sums of times, such as `long_stop` and the extension caps, saturate at the largest `u64`: the Resolver may set any `settle_by`, and a deadline must always compute.
+Sums of times, such as `long_stop` and the extension caps, saturate at the largest `u64`: a pool from before 3.4.0 may hold any `settle_by`, since the Resolver's extension had no cap then, and a deadline must always compute.
 
 For an award `a`:
 
@@ -137,7 +138,7 @@ For an award `a`:
 |---|---|---|---|
 | Admin | `Admin` (shared with 1.8.0) | two-step change | configuration, tokens, pause, stop, upgrades. Never moves pool money, edits an award or changes a live pool's fee |
 | Fee authority | `FeeAuthority` | admin | `grant_fee`, the only way to a fee below the default |
-| Resolver | `Resolver` | admin | `extend_goal_by`; `extend_settle_by` beyond the owner's cap; `approve_release` in cosign pools; propose, execute and withdraw settlements; decline an owner's settlement request. Never made a payee, and never pays itself (invariant 14) |
+| Resolver | `Resolver` | admin | `extend_goal_by`; `extend_settle_by` beyond the owner's cap, up to `RESOLVER_SETTLE_EXTENSION_MAX` past `settle_by_original`; `approve_release` in cosign pools; propose, execute and withdraw settlements; decline an owner's settlement request. Never made a payee, and never pays itself (invariant 14) |
 | Fee account | `PoolFeeAccount` | admin | receives fees; no powers |
 | Owner | `Pool.owner` | `create_pool` | funds, awards, releases, schedules, reduces, disputes, withdraws and cancels where the rules allow |
 | Manager | `Pool.manager` | owner | `award`, `raise`, `release` and `schedule`, only on awards a manager created, and only up to `manager_allowance` |
@@ -455,9 +456,9 @@ The platform marks a pool live only when its `pool_created` event matches the in
 
 **`extend_settle_by(by, pid, to)`**
 
-- Authorizer: `by`, which is the owner or the Resolver (`Unauthorized`). A `by` equal to the owner takes the owner's path and cap even when it is also the Resolver.
-- Checks: init, pool, open. Allowed during a pause and a stop.
-- Preconditions: `to > settle_by` (`InvalidArgument`); if `by` is the owner, `to <= settle_by_original + windows.owner_settle_extension_max` (`LimitExceeded`); the Resolver has no cap.
+- Authorizer: `by`, which is the owner or the Resolver (`Unauthorized`). A `by` equal to the owner takes the owner's path and cap even when it is also the Resolver; any other `by` takes the Resolver's path.
+- Checks: init, pool, open. The owner's path is allowed during a pause and a stop. The Resolver's path is allowed during a pause only: it then checks stop (`Stopped`) before it asks for the signature.
+- Preconditions: `to > settle_by` (`InvalidArgument`); on the owner's path `to <= settle_by_original + windows.owner_settle_extension_max`, and on the Resolver's `to <= settle_by_original + RESOLVER_SETTLE_EXTENSION_MAX` (`LimitExceeded`). Both caps count from `settle_by_original`, so neither party's extensions add to the other's.
 - Effects: sets `settle_by`, which also moves the long stop.
 - Events: `settle_by_extended`.
 
@@ -777,8 +778,8 @@ The pause blocks only new money in and new allocations. The stop blocks everythi
 | `create_pool`, `fund`, `award`, `raise`, `schedule` | blocked | blocked |
 | `propose_settlement`, `execute_settlement` | blocked | blocked |
 | `release`, `approve_release`, `approve_request`, `execute`, `request_payment`, `reduce`, `expire`, `claim` | open | blocked |
-| `withdraw`, `withdraw_contribution`, `cancel`, `refund`, `claim_residual`, `sweep_fees`, `extend_goal_by` | open | blocked |
-| `dispute`, `cancel_scheduled`, `set_manager`, `extend_settle_by`, `request_settlement`, `decline_settlement_request`, `withdraw_settlement` | open | open |
+| `withdraw`, `withdraw_contribution`, `cancel`, `refund`, `claim_residual`, `sweep_fees`, `extend_goal_by`, `extend_settle_by` by the Resolver | open | blocked |
+| `dispute`, `cancel_scheduled`, `set_manager`, `extend_settle_by` by the owner, `request_settlement`, `decline_settlement_request`, `withdraw_settlement` | open | open |
 | configuration and upgrade entrypoints, reads | open | open |
 
 A settlement is Boundless acting on a pool, not a user leaving it, so the pause and the stop both block its proposal and execution; the owner's ask, the Resolver's decline of it and the Resolver's withdrawal change no balance and stay open.
@@ -890,7 +891,7 @@ For a pool, its liability is what the contract owes on its behalf: while Open, `
 7. Each id is created once. A release entry pays at most once, and never before its `not_before` unless the owner approves a request early (`approve_request`).
 8. For each token, the contract's balance is at least the sum of the liabilities of that token's pools plus `FeeOwed(token)`. The difference is surplus that no entrypoint can move.
 9. A locked pool's money leaves only as award payouts, through a settlement, or by a cancel from the long stop.
-10. `settle_by` and `goal_by` only move forward.
+10. `settle_by` and `goal_by` only move forward, and an extension never sets `settle_by` more than `RESOLVER_SETTLE_EXTENSION_MAX` past `settle_by_original`.
 11. No award is created or raised for a payee on the refused list (section 6) at that moment.
 12. Held payments never expire: no cancel, long stop or settlement reduces `held`; only `claim` pays it, to the recorded recipient.
 13. A pool's `fee_bps` and `fee_mode` never change after create, `fee_bps <= 1,000`, and every fee is the floor of the amount times `fee_bps` over 10,000.
@@ -1045,6 +1046,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 33. The Resolver declines an owner's request with its own call rather than an empty settlement that blocks the pool for the notice. It is refused while any settlement is pending (`SettlementPending`), rather than clearing both: clearing both would have to withdraw a settlement on another ground too, or leave one on `OwnerRequest` whose ground is gone. The refusal reuses the existing check and error, and the Resolver withdraws first.
 34. `withdraw` takes up to `withdrawable`, which leaves backers covered, instead of refusing every pool a backer paid into (3.1.0). Goal pools follow the same rule rather than staying refused. The limit is the owner's own money nobody was awarded, which backers never had a claim on: the goal counts `backer_funded` only, so a withdrawal can't change `goal_met`; nothing is awarded before the goal is met, so until then the limit is what the owner put in; and `withdraw_contribution` lowers `backer_funded` and `unallocated` by the same amount, so it can't leave another backer short. Refusing goal pools would keep an owner's own contribution stuck until a cancel, and a goal pool can't be locked (item 13). A withdrawal over the limit fails `InsufficientFunds`, as one over `unallocated` did; `WrongState` is left for a locked pool.
 35. `withdraw` is refused while a settlement is pending (`SettlementPending`, the check `raise` and `schedule` use), rather than letting a settlement's `Award` cap itself at `unallocated - backer_funded`. The owner's money is what the Resolver proposed to pay from; capping the award instead would change what a proposed settlement pays after its hash was published, and an owner with no backers could still empty the pool under it. Paying awards at once stays open during the notice, as before. A locked pool still fails `WrongState` first, since only a locked pool can carry a requested settlement.
+36. The Resolver's `extend_settle_by` is capped at `RESOLVER_SETTLE_EXTENSION_MAX`, 365 days past `settle_by_original`, and refused during a stop. Without a cap one Resolver call could set `settle_by` to the largest `u64`, which puts the long stop out of reach and takes away the wind-down invariant 16 gives funders when no role acts. With it, the long stop of a pool is at most 365 days plus its `long_stop` window (730 days at most) after `settle_by_original`. A stop blocks the exits, so an extension during one would move the long stop while funders can't act; the Resolver waits until the stop ends. The owner's path is unchanged and stays open during a pause and a stop, so an owner can still end an overdue ground during a notice (TEST-PLAN S10). The cap only refuses new extensions: a `settle_by` the Resolver set under an earlier version stays.
 
 ## 16. Appendix: 1.8.0 key names and event topics
 
