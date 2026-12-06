@@ -133,6 +133,7 @@ fn a_guardian_takes_effect_one_timelock_after_its_proposal() {
 
     fixture.set_time(effective_at - 1);
     client.stop(admin, &(effective_at - 1 + STOP_MAX));
+    fixture.propose_successor();
     assert_eq!(
         contract_error(client.try_guardian_lift_stop(&guardian)),
         PoolError::Unauthorized
@@ -141,6 +142,11 @@ fn a_guardian_takes_effect_one_timelock_after_its_proposal() {
     fixture.set_time(effective_at);
     assert_eq!(client.guardian(), Some(guardian.clone()));
     assert_eq!(client.guardian_pending(), None);
+    // The stop renews with the guardian in force, which then lifts it.
+    client.stop(
+        admin,
+        &(effective_at - 1 + MIN_TIMELOCK + STOP_RENEWAL_SLACK),
+    );
     client.guardian_lift_stop(&guardian);
     // In force with no write: the next change to the role moves it in.
     assert_eq!(stored::<Address>(&fixture, PoolKey::Guardian), None);
@@ -339,21 +345,28 @@ fn the_guardian_cancels_the_pending_upgrade() {
 }
 
 #[test]
-fn the_guardian_lifts_a_stop() {
+fn the_guardian_lifts_only_a_renewed_stop() {
     let fixture = Fixture::deployed();
-    let client = &fixture.client;
+    let (admin, client) = (&fixture.admin, &fixture.client);
     let guardian = fixture.install_guardian();
     assert_eq!(
         contract_error(client.try_guardian_lift_stop(&guardian)),
         PoolError::WrongState
     );
-    client.stop(&fixture.admin, &(START + STOP_MAX));
-    for other in [&fixture.admin, &fixture.account()] {
+    fixture.propose_successor();
+    client.stop(admin, &(START + STOP_MAX));
+    for other in [admin, &fixture.account()] {
         assert_eq!(
             contract_error(client.try_guardian_lift_stop(other)),
             PoolError::Unauthorized
         );
     }
+    assert_eq!(
+        contract_error(client.try_guardian_lift_stop(&guardian)),
+        PoolError::WrongState
+    );
+    let cap = START + MIN_TIMELOCK + STOP_RENEWAL_SLACK;
+    client.stop(admin, &cap);
     fixture.advance(60);
 
     client.guardian_lift_stop(&guardian);
@@ -363,11 +376,59 @@ fn the_guardian_lifts_a_stop() {
         fixture.emitted(),
         [fixture.event(events::GuardianStopLifted {})]
     );
-    assert_eq!(client.stop_state().unwrap().until, START + 60);
+    assert_eq!(
+        client.stop_state(),
+        Some(StopState {
+            until: START + 60,
+            started_at: START,
+            renewed: true,
+        })
+    );
     // The gap before a new incident runs from the guardian's lift too.
     assert_eq!(
-        contract_error(client.try_stop(&fixture.admin, &(START + 61))),
+        contract_error(client.try_stop(admin, &(START + 61))),
         PoolError::LimitExceeded
+    );
+}
+
+// The admin's first stop of an incident runs its course: the guardian can't
+// lift it, and cancelling the upgrade it waits for leaves it in place.
+#[test]
+fn the_admins_first_stop_runs_its_course() {
+    let fixture = Fixture::deployed();
+    let (admin, client) = (&fixture.admin, &fixture.client);
+    let guardian = fixture.install_guardian();
+    fixture.propose_successor();
+    let until = START + STOP_MAX;
+    client.stop(admin, &until);
+
+    assert_eq!(
+        contract_error(client.try_guardian_lift_stop(&guardian)),
+        PoolError::WrongState
+    );
+    client.guardian_cancel_upgrade(&guardian);
+
+    fixture.set_time(until - 1);
+    assert_eq!(
+        contract_error(client.try_guardian_lift_stop(&guardian)),
+        PoolError::WrongState
+    );
+    assert_eq!(
+        client.stop_state(),
+        Some(StopState {
+            until,
+            started_at: START,
+            renewed: false,
+        })
+    );
+    assert_eq!(
+        contract_error(client.try_sweep_fees(&fixture.usdc.address())),
+        PoolError::Stopped
+    );
+    fixture.set_time(until);
+    assert_eq!(
+        contract_error(client.try_sweep_fees(&fixture.usdc.address())),
+        PoolError::WrongState
     );
 }
 

@@ -319,6 +319,9 @@ fn configuration_and_upgrades_run_during_a_pause_and_a_stop() {
 
     assert!(client.config().entries_paused);
     assert_eq!(client.stop_state().unwrap().until, now + STOP_MAX);
+    // The guardian lifts a stop once the admin has renewed it.
+    client.propose_upgrade(&new_admin, &fixture.hash(), &fixture.text("next"));
+    client.stop(&new_admin, &renewal_cap(&fixture));
     client.guardian_lift_stop(&guardian);
     assert_eq!(client.stop_state().unwrap().until, now);
 }
