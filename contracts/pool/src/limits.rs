@@ -55,11 +55,22 @@ pub const ADMIN_PENDING_WINDOW: u64 = 7 * DAY;
 pub const FEE_GRANT_MAX: u64 = 30 * DAY;
 
 // The Wasm of the events contract 1.8.0, which this address ran before pool v1
-// and which can't see a pool. Testnet holds the same Wasm, so both builds
-// refuse it once a pool is funded.
+// and which can't see a pool. Both builds refuse it once a pool is funded.
 pub const EVENTS_V1_8_0_WASM_HASH: [u8; 32] = [
     0xac, 0xf7, 0x0c, 0xa0, 0x19, 0xf7, 0x5e, 0xe6, 0xbc, 0x60, 0xf7, 0x80, 0x62, 0x54, 0xdf, 0xb3,
     0x50, 0x8f, 0xd5, 0xa7, 0x66, 0x34, 0xc7, 0x08, 0x97, 0x7e, 0x60, 0x30, 0x87, 0x0d, 0xc6, 0x54,
+];
+
+// The Wasm of the events contract 2.1.0, which the testnet events contract
+// CBEODVJGUYCIYTVXD7KI5UG3BJ2UE4T7AGI2TGY3T4Q5GQRFGTRYVTZP runs before pool v1
+// (spec 12.7) and which can't see a pool either, so the testnet build refuses
+// it too. The hash is the one that contract's apply_upgrade to 2.1.0 installed
+// on 8 Oct 2026, and testnet serves under it a Wasm whose `version` meta is
+// 2.1.0.
+#[cfg(feature = "testnet")]
+pub const EVENTS_V2_1_0_WASM_HASH: [u8; 32] = [
+    0xc7, 0x42, 0xcb, 0x96, 0xe0, 0xa9, 0x2f, 0x10, 0x24, 0x1c, 0xe3, 0xd3, 0x5c, 0xd2, 0x1b, 0x09,
+    0xb2, 0xf3, 0x82, 0xfc, 0x4f, 0x46, 0x96, 0xa1, 0xb5, 0xfa, 0xc2, 0x90, 0xd1, 0xb9, 0xcd, 0x38,
 ];
 
 pub const TTL_REFRESH_MARGIN_LEDGERS: u32 = 17_280;

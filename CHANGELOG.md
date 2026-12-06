@@ -27,6 +27,7 @@ All notable changes to this contract. The format follows [Keep a Changelog](http
 - Applying an upgrade first writes a Resolver or guardian change that has taken effect into the `Resolver` or `Guardian` key.
 - `extend_settle_by` is refused, for the owner and the Resolver, from the pool's long stop.
 - The address a Resolver change names is a refused payee from `set_resolver`, not only once the change is in force.
+- Testnet builds also refuse an upgrade to events 2.1.0's Wasm once the contract has been funded.
 
 ## 3.3.0 - 2026-12-05
 
