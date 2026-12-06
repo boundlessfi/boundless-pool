@@ -11,7 +11,7 @@ Version 3.3.0, against `SPEC.md` in this folder. Section and invariant numbers r
 | Properties | Random call sequences, with every invariant checked after every call (section 6) | `contracts/pool/src/testutils/props.rs`, with `proptest`, run on the native contract and on the upgraded mainnet address (R7) |
 | Addresses | The matrix in section 4, through every payout path | unit and scenario |
 | Upgrade replay | The cases in section 5, on a protocol 30 host | `contracts/replay`, run by `scripts/replay.sh` |
-| Limits | Event bytes per batch on the SDK 30 host with mainnet limits; footprint and instructions per batch at mainnet settings | `contracts/pool/src/tests/events.rs`; a measurement test on testnet |
+| Limits | Event bytes per batch on the SDK 30 host with mainnet limits, for awards and settlements paid or held, refund batches and a settlement ending in `Cancel` (spec 10.1); footprint and instructions per batch at mainnet settings | `contracts/pool/src/tests/events.rs`; a measurement test on testnet |
 | Static | Scout and OpenZeppelin's detectors; the disjointness, call and upgrade checks in section 7 | By hand before each release |
 
 The scenario suite is the sign-off artifact for each release, with the spec. `contracts/pool/scenarios` holds scenarios as data, with the events and balances they must reach; `tests::scenarios` runs each on the contract, and a client's own test suite can run the same files. B2 is the first.

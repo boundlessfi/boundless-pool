@@ -13,8 +13,10 @@ use soroban_sdk::{Address, BytesN, MuxedAddress};
 
 use super::storage::pool_event_specs;
 use crate::limits::{DAY, MAX_BATCH};
-use crate::testutils::fixtures::{muxed, plain, Fixture, SETTLE_BY};
-use crate::types::{AwardItem, FeeMode, Ground, PoolTerms, SettlementAction};
+use crate::testutils::fixtures::{edit_trustline, muxed, plain, Fixture, SETTLE_BY};
+use crate::types::{
+    AwardItem, FeeMode, Ground, PoolStatus, PoolTerms, RefundItem, SettlementAction,
+};
 
 struct Row {
     name: String,
@@ -363,5 +365,261 @@ fn a_settlement_costs_its_measured_event_bytes() {
     assert_eq!(
         [g, c, m, w].map(|recipient| settled_awards(1, recipient)),
         [1008, 1000, 1076, 1068]
+    );
+}
+
+// Payees whose payout is held: the token refuses them, or, for one at its
+// trustline limit, refuses the transfer it tries.
+fn untrusted_g(fixture: &Fixture) -> MuxedAddress {
+    plain(&fixture.account())
+}
+
+fn deauthorized_g(fixture: &Fixture) -> MuxedAddress {
+    let holder = fixture.holder(0);
+    fixture.deauthorize(&holder);
+    plain(&holder)
+}
+
+fn capped(fixture: &Fixture) -> Address {
+    let holder = fixture.holder(0);
+    edit_trustline(&fixture.env, &holder, &fixture.usdc, |line| line.limit = 1);
+    holder
+}
+
+fn capped_g(fixture: &Fixture) -> MuxedAddress {
+    plain(&capped(fixture))
+}
+
+// An M passes the refused list only with an authorized trustline, so the M
+// whose payout is held is one at its limit.
+fn capped_m(fixture: &Fixture) -> MuxedAddress {
+    muxed(&capped(fixture))
+}
+
+fn deauthorized_c(fixture: &Fixture) -> MuxedAddress {
+    let wallet = fixture.deployed_contract();
+    fixture.deauthorize(&wallet);
+    plain(&wallet)
+}
+
+fn deauthorized_w(fixture: &Fixture) -> MuxedAddress {
+    let wallet = fixture.deployed_contract();
+    fixture.deauthorize(&wallet);
+    muxed(&wallet)
+}
+
+const HELD: [fn(&Fixture) -> MuxedAddress; 6] = [
+    untrusted_g,
+    deauthorized_g,
+    capped_g,
+    capped_m,
+    deauthorized_c,
+    deauthorized_w,
+];
+
+// The event bytes of one award batch paid at once in a FromRelease pool, every
+// payout held. The fee account takes each fee.
+fn held_batch(count: u32, recipient: fn(&Fixture) -> MuxedAddress) -> u32 {
+    let (fixture, terms) = prize_pool(FeeMode::FromRelease);
+    let owner = fixture.holder(100_000);
+    let pid = fixture.create(&owner, &terms);
+    fixture.fund(&pid, &owner, 50_000);
+    let items: Vec<AwardItem> = (0..count)
+        .map(|_| AwardItem {
+            pay_now: true,
+            ..fixture.item_to(&recipient(&fixture), 1_000)
+        })
+        .collect();
+    fixture.env.cost_estimate().budget().reset_unlimited();
+    fixture.client.award(&owner, &pid, &fixture.batch(&items));
+    let bytes = event_bytes(&fixture);
+    for item in &items {
+        assert_eq!(
+            fixture.client.get_award(&pid, &item.award).unwrap().held,
+            975
+        );
+    }
+    bytes
+}
+
+fn settled_held_awards(count: u32, recipient: fn(&Fixture) -> MuxedAddress) -> u32 {
+    let (fixture, terms, pid, _) = funded_prize_pool();
+    let actions: Vec<SettlementAction> = (0..count)
+        .map(|_| SettlementAction::Award(fixture.settlement_award_id(), recipient(&fixture), 50))
+        .collect();
+    let bytes = settled(&fixture, &terms, &pid, actions.clone());
+    for action in actions {
+        let SettlementAction::Award(award, _, _) = action else {
+            unreachable!();
+        };
+        assert_eq!(fixture.client.get_award(&pid, &award).unwrap().held, 49);
+    }
+    bytes
+}
+
+// Disputed requests paid by settlement to payees deauthorized after they
+// asked. Only a G or a C can request payment.
+fn settled_held_requests(count: u32, recipient: fn(&Fixture) -> MuxedAddress) -> u32 {
+    let (fixture, terms, pid, owner) = funded_prize_pool();
+    let payees: Vec<MuxedAddress> = (0..count).map(|_| recipient(&fixture)).collect();
+    let items: Vec<AwardItem> = payees
+        .iter()
+        .map(|payee| fixture.item_to(payee, 50))
+        .collect();
+    fixture.award(&owner, &pid, &items);
+    let mut actions = Vec::new();
+    for item in &items {
+        let release = fixture.hash();
+        fixture
+            .client
+            .request_payment(&pid, &item.award, &release, &50);
+        fixture.client.dispute(&pid, &item.award, &release);
+        actions.push(SettlementAction::PayRequest(item.award.clone(), release));
+    }
+    for payee in &payees {
+        fixture.deauthorize(&payee.address());
+    }
+    let bytes = settled(&fixture, &terms, &pid, actions);
+    for item in &items {
+        assert_eq!(
+            fixture.client.get_award(&pid, &item.award).unwrap().held,
+            49
+        );
+    }
+    bytes
+}
+
+// The event bytes of a refund batch of `count` backers of a cancelled pool,
+// each paid in full.
+fn refund_batch(count: u32, backer: fn(&Fixture) -> Address) -> u32 {
+    let fixture = Fixture::unpaused();
+    let owner = fixture.holder(0);
+    let pid = fixture.create(&owner, &fixture.terms());
+    let mut items = soroban_sdk::Vec::new(&fixture.env);
+    for _ in 0..count {
+        let from = backer(&fixture);
+        fixture.mint(&from, 2_000);
+        let contribution = fixture.fund(&pid, &from, 1_000);
+        items.push_back(RefundItem { from, contribution });
+    }
+    fixture.client.cancel(&pid);
+    fixture.env.cost_estimate().budget().reset_unlimited();
+    fixture.client.refund(&pid, &items);
+    let bytes = event_bytes(&fixture);
+    for item in items.iter() {
+        let record = fixture
+            .client
+            .get_contribution(&pid, &item.from, &item.contribution)
+            .unwrap();
+        assert_eq!(record.refunded, Some(1_000));
+    }
+    bytes
+}
+
+fn g_backer(fixture: &Fixture) -> Address {
+    fixture.holder(0)
+}
+
+fn c_backer(fixture: &Fixture) -> Address {
+    fixture.deployed_contract()
+}
+
+// The event bytes of an overdue settlement of `count` awards paid at once,
+// then `Cancel`, which pays the owner what is left.
+fn settled_awards_then_cancel(count: u32, recipient: fn(&Fixture) -> MuxedAddress) -> u32 {
+    let (fixture, terms, pid, owner) = funded_prize_pool();
+    let mut actions: Vec<SettlementAction> = (0..count)
+        .map(|_| SettlementAction::Award(fixture.settlement_award_id(), recipient(&fixture), 50))
+        .collect();
+    actions.push(SettlementAction::Cancel);
+    let before = fixture.balance(&owner);
+    let bytes = settled(&fixture, &terms, &pid, actions);
+    let pool = fixture.client.get_pool(&pid).unwrap();
+    assert_eq!(pool.status, PoolStatus::Cancelled);
+    assert_eq!(pool.residual_held, 0);
+    assert_eq!(
+        fixture.balance(&owner) - before,
+        1_000 - 50 * i128::from(count)
+    );
+    bytes
+}
+
+#[test]
+fn held_payouts_refunds_and_a_cancel_cost_their_measured_event_bytes() {
+    // A held payout's fee transfer, `payment_deferred` and payout event.
+    assert_eq!(
+        HELD.map(|recipient| held_batch(1, recipient)),
+        [744, 744, 744, 752, 740, 748]
+    );
+    assert_eq!(
+        HELD.map(|recipient| settled_held_awards(1, recipient)),
+        [984, 984, 984, 992, 980, 988]
+    );
+    assert_eq!(
+        [g, c].map(|recipient| settled_held_requests(1, recipient)),
+        [1004, 1000]
+    );
+    // A refund's transfer and `refunded`.
+    assert_eq!(
+        [g_backer, c_backer].map(|backer| refund_batch(1, backer)),
+        [464, 456]
+    );
+    // `cancelled`, the residual's transfer to the owner and
+    // `settlement_executed`.
+    assert_eq!(settled_awards_then_cancel(0, g), 772);
+    assert_eq!(
+        [g, c, m, w].map(|recipient| settled_awards_then_cancel(1, recipient)),
+        [1540, 1532, 1608, 1600]
+    );
+}
+
+#[test]
+fn a_full_batch_of_held_payouts_fits_the_event_limit() {
+    // A held item makes one transfer, the fee's.
+    let room = InvocationResourceLimits::mainnet().contract_events_size_bytes
+        - MAX_BATCH * twelve_letter_code_bytes();
+
+    for recipient in HELD {
+        assert!(held_batch(MAX_BATCH, recipient) <= room);
+        assert!(settled_held_awards(MAX_BATCH, recipient) <= room);
+    }
+    for recipient in [g, c] {
+        assert!(settled_held_requests(MAX_BATCH, recipient) <= room);
+    }
+    // The largest, 18 requests to G payees, with a twelve-letter code.
+    assert_eq!(
+        settled_held_requests(MAX_BATCH, g) + MAX_BATCH * twelve_letter_code_bytes(),
+        14_208
+    );
+}
+
+#[test]
+fn a_full_refund_batch_fits_the_event_limit() {
+    // A refund makes one transfer.
+    let room = InvocationResourceLimits::mainnet().contract_events_size_bytes
+        - MAX_BATCH * twelve_letter_code_bytes();
+
+    for backer in [g_backer, c_backer] {
+        assert!(refund_batch(MAX_BATCH, backer) <= room);
+    }
+    assert_eq!(
+        refund_batch(MAX_BATCH, g_backer) + MAX_BATCH * twelve_letter_code_bytes(),
+        8_568
+    );
+}
+
+#[test]
+fn a_full_settlement_ending_in_cancel_fits_the_event_limit() {
+    // Each award makes two transfers, and the cancel one, the owner's residual.
+    let transfers = 2 * (MAX_BATCH - 1) + 1;
+    let room = InvocationResourceLimits::mainnet().contract_events_size_bytes
+        - transfers * twelve_letter_code_bytes();
+
+    for recipient in [g, c, m, w] {
+        assert!(settled_awards_then_cancel(MAX_BATCH - 1, recipient) <= room);
+    }
+    assert_eq!(
+        settled_awards_then_cancel(MAX_BATCH - 1, m) + transfers * twelve_letter_code_bytes(),
+        15_404
     );
 }
