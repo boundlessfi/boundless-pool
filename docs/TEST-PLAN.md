@@ -202,6 +202,7 @@ Each row is one scenario. "Expect" lists what the test asserts beyond the model'
 | U6 | V1 state under a test V2 Wasm that adds a struct field and a key | Every entry reads; the V2 still exposes `propose_upgrade` and `apply_upgrade` | `replay::next::pool_v1_state_reads_under_the_next_version_which_can_still_upgrade`, on the upgraded mainnet address. The V2 is this source built with `--features upgrade-test`: it reads the stored `Config` into a struct with one field more, writes that field and a new key, and upgrades back to the release Wasm, which then reads the wider `Config` |
 | U7 | Propose 1.8.0's Wasm hash before any fund; fund; apply at `executable_at`; cancel and propose it again; propose a hash one bit away, then the successor | Proposed; `Funded` set by the fund; `UpgradeNotAllowed` at apply with the proposal kept, and again at propose; both accepted (spec 12.5) | `upgrade::events_1_8_0_is_refused_once_a_pool_is_funded` |
 | U8 | Fund twice; remove `Funded`, as an instance funded before 3.4.0 lacks it, propose 1.8.0's hash, fund again and apply | The second fund writes one entry fewer than the first; the proposal lands; the next fund sets `Funded` again; apply fails `UpgradeNotAllowed` | `upgrade::the_first_fund_marks_the_instance_funded_once` |
+| U9 | A Resolver change and a guardian change in force when an upgrade is applied; on a second instance, a Resolver change made a second before the apply | `upgrade_completed` is the only event; `Resolver` and `Guardian` name the ones in force and `ResolverPending` and `GuardianPending` are gone; the change still waiting stays in `ResolverPending` and `Resolver` keeps the one in force | `upgrade::applying_an_upgrade_stores_the_roles_in_force` |
 
 ## 4. Address matrix
 
@@ -342,9 +343,9 @@ GitHub Actions runs `ci.yml` on every pull request to the `testnet` and `mainnet
 
 As of 6 Dec 2026:
 
-- Scenarios (section 3): 122 of 124 have a test. M7 (a frozen entry) has none, and A14 (the testnet meta) is checked by hand (section 7). U6 and the upgrade half of B9 run in the replay, on the test V2.
+- Scenarios (section 3): 123 of 125 have a test. M7 (a frozen entry) has none, and A14 (the testnet meta) is checked by hand (section 7). U6 and the upgrade half of B9 run in the replay, on the test V2.
 - Address matrix (section 4): every row has a test.
 - Replay (section 5): all 16 run on the release Wasm, against the stand-ins listed there; R1 and R12's check of the refused hash also run in `cargo test`.
 - Properties (section 6): invariants 1 to 21 and 23 to 26 are checked after every call, with the gaps listed there; 22 is held by unit tests.
 - Authorization (section 2): every unit test checks the recorded authorization of each pool call the contract accepts, so every scenario with a test does, through all 48 entrypoints that take a signature; a `cargo test` run checks about 13,000 calls, 7,000 of them signed. None is signed: the testnet run with a smart wallet covers signatures (spec Q1).
-- `cargo test` runs 343 unit tests and the replay's 19, of which 17 need the release Wasm and run under `scripts/replay.sh`.
+- `cargo test` runs 344 unit tests and the replay's 19, of which 17 need the release Wasm and run under `scripts/replay.sh`.

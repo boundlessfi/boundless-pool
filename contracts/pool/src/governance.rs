@@ -79,13 +79,30 @@ pub(crate) fn require_unheld(env: &Env, candidate: &Address, role: Role) -> Resu
     Ok(())
 }
 
-// Naming the Resolver in force drops a pending change.
-pub(crate) fn change_resolver(env: &Env, resolver: &Address) {
+// Moves a Resolver change that has taken effect into `Resolver` and removes
+// its pending entry, so the stored key names the Resolver in force.
+pub(crate) fn store_resolver_in_force(env: &Env) {
     if let Some(change) = storage::resolver_pending(env) {
         if in_force(env, change.effective_at) {
             storage::set_resolver(env, &change.resolver);
+            storage::remove_resolver_pending(env);
         }
     }
+}
+
+// The same for a guardian change.
+pub(crate) fn store_guardian_in_force(env: &Env) {
+    if let Some(change) = storage::guardian_pending(env) {
+        if in_force(env, change.effective_at) {
+            storage::set_guardian(env, &change.guardian);
+            storage::remove_guardian_pending(env);
+        }
+    }
+}
+
+// Naming the Resolver in force drops a pending change.
+pub(crate) fn change_resolver(env: &Env, resolver: &Address) {
+    store_resolver_in_force(env);
     if storage::resolver(env).as_ref() == Some(resolver) {
         storage::remove_resolver_pending(env);
     } else {
@@ -120,11 +137,7 @@ pub(crate) fn propose_guardian(
         .ledger()
         .timestamp()
         .saturating_add(upgrade::timelock_in_force(env)?);
-    if let Some(change) = storage::guardian_pending(env) {
-        if in_force(env, change.effective_at) {
-            storage::set_guardian(env, &change.guardian);
-        }
-    }
+    store_guardian_in_force(env);
     storage::set_guardian_pending(
         env,
         &GuardianPending {

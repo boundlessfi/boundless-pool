@@ -124,6 +124,10 @@ pub(crate) fn apply(env: &Env, admin: Address) -> Result<(), PoolError> {
     // new code takes effect only when this invocation ends.
     storage::remove_upgrade_proposal(env);
     stop::end(env);
+    // The code changes when this call ends, so a role change in force is
+    // written into its key first and the stored roles are current for it.
+    governance::store_resolver_in_force(env);
+    governance::store_guardian_in_force(env);
     events::UpgradeCompleted {
         wasm_hash: proposal.wasm_hash.clone(),
         version: proposal.version,

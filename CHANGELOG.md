@@ -24,6 +24,7 @@ All notable changes to this contract. The format follows [Keep a Changelog](http
 - The release Wasm is the same whether it is built on amd64 or arm64, and a release fails if the two differ. Releases up to 3.3.0 rebuild only with the build script at their own tag.
 - The guardian can lift a stop only once the admin has renewed it; the admin's first stop of an incident runs its course.
 - In a goal pool, `release` is refused while a settlement is pending.
+- Applying an upgrade first writes a Resolver or guardian change that has taken effect into the `Resolver` or `Guardian` key.
 
 ## 3.3.0 - 2026-12-05
 

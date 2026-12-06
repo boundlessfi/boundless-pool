@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: MIT
-use soroban_sdk::{Address, BytesN};
+use soroban_sdk::{Address, BytesN, Env, TryFromVal, Val};
 
 use crate::errors::PoolError;
 use crate::events;
 use crate::limits::{
-    DAY, EVENTS_V1_8_0_WASM_HASH, MAX_TIMELOCK, MIN_TIMELOCK, UPGRADE_APPLY_WINDOW, VERSION,
+    DAY, EVENTS_V1_8_0_WASM_HASH, MAX_TIMELOCK, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY,
+    UPGRADE_APPLY_WINDOW, VERSION,
 };
 use crate::storage::PoolKey;
 use crate::testutils::fixtures::{contract_error, Fixture, START, SUCCESSOR_VERSION};
-use crate::types::{TimelockChange, UpgradeProposal};
+use crate::types::{GuardianPending, ResolverPending, TimelockChange, UpgradeProposal};
+
+fn stored<T: TryFromVal<Env, Val>>(fixture: &Fixture, key: PoolKey) -> Option<T> {
+    fixture
+        .env
+        .as_contract(&fixture.pool, || fixture.env.storage().instance().get(&key))
+}
 
 #[test]
 fn a_proposal_waits_for_the_timelock_in_force() {
@@ -198,6 +205,64 @@ fn apply_closes_at_expires_at() {
     fixture.set_time(expires_at - 1);
     fixture.client.apply_upgrade(&fixture.admin);
     assert_eq!(fixture.client.version(), fixture.text(SUCCESSOR_VERSION));
+}
+
+// The code changes when apply ends, so a Resolver or guardian change in force
+// is written into its key first; one still waiting stays pending.
+#[test]
+fn applying_an_upgrade_stores_the_roles_in_force() {
+    let fixture = Fixture::deployed();
+    let (admin, client) = (&fixture.admin, &fixture.client);
+    let (resolver, guardian) = (fixture.account(), fixture.account());
+    client.propose_guardian(admin, &guardian);
+    client.set_resolver(admin, &resolver);
+    let wasm_hash = fixture.propose_successor();
+    fixture.set_time(START + MIN_TIMELOCK);
+    assert_eq!(client.config().resolver, resolver);
+    assert_eq!(client.guardian(), Some(guardian.clone()));
+    assert_eq!(
+        stored::<Address>(&fixture, PoolKey::Resolver),
+        Some(fixture.resolver.clone())
+    );
+    assert_eq!(stored::<Address>(&fixture, PoolKey::Guardian), None);
+
+    client.apply_upgrade(admin);
+
+    assert_eq!(
+        fixture.emitted(),
+        [fixture.event(events::UpgradeCompleted {
+            wasm_hash,
+            version: fixture.text(SUCCESSOR_VERSION),
+        })]
+    );
+    assert_eq!(stored(&fixture, PoolKey::Resolver), Some(resolver));
+    assert_eq!(
+        stored::<ResolverPending>(&fixture, PoolKey::ResolverPending),
+        None
+    );
+    assert_eq!(stored(&fixture, PoolKey::Guardian), Some(guardian));
+    assert_eq!(
+        stored::<GuardianPending>(&fixture, PoolKey::GuardianPending),
+        None
+    );
+
+    let fixture = Fixture::deployed();
+    let waiting = ResolverPending {
+        resolver: fixture.account(),
+        effective_at: START + MIN_TIMELOCK - 1 + RESOLVER_CHANGE_DELAY,
+    };
+    fixture.propose_successor();
+    fixture.set_time(START + MIN_TIMELOCK - 1);
+    fixture
+        .client
+        .set_resolver(&fixture.admin, &waiting.resolver);
+    fixture.set_time(START + MIN_TIMELOCK);
+    fixture.client.apply_upgrade(&fixture.admin);
+    assert_eq!(
+        stored(&fixture, PoolKey::Resolver),
+        Some(fixture.resolver.clone())
+    );
+    assert_eq!(stored(&fixture, PoolKey::ResolverPending), Some(waiting));
 }
 
 #[test]
