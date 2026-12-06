@@ -55,7 +55,8 @@ jobs:
           echo "$meta" | jq -e --arg repo "github:$GITHUB_REPOSITORY" --arg version "${GITHUB_REF_NAME#v}" '
             map(.sc_meta_v0) as $m
             | ($m | any(.key == "source_repo" and .val == $repo))
-              and ($m | any(.key == "version" and .val == $version))'
+              and ($m | any(.key == "version" and .val == $version))
+              and ($m | all(.key != "network"))'
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
