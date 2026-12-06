@@ -8,7 +8,7 @@ use crate::events;
 use crate::fees;
 use crate::limits::{
     GOAL_EXTENSION_BOUNDS, LONG_STOP_BOUNDS, MAX_REVIEW, OWNER_SETTLE_EXTENSION_BOUNDS,
-    SETTLEMENT_NOTICE_BOUNDS, SETTLE_GRACE_BOUNDS,
+    SETTLEMENT_NOTICE_BOUNDS, SETTLE_BY_MAX_AHEAD, SETTLE_GRACE_BOUNDS,
 };
 use crate::storage;
 use crate::types::{Pool, PoolStatus, PoolTerms, PoolWindows};
@@ -103,7 +103,10 @@ pub(crate) fn set_manager(
 
 fn check_terms(env: &Env, owner: &Address, terms: &PoolTerms) -> Result<(), PoolError> {
     let now = env.ledger().timestamp();
+    // A bounded settle_by keeps every deadline a new pool computes, the long
+    // stop included, short of the largest u64.
     if terms.settle_by <= now
+        || terms.settle_by > now.saturating_add(SETTLE_BY_MAX_AHEAD)
         || terms.review_secs > MAX_REVIEW
         || !goal_fits(now, terms)
         || !windows_fit(&terms.windows)

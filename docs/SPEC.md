@@ -96,6 +96,7 @@ Idempotency comes from state: a repeated create returns `AlreadyExists`, and a r
 | `ADMIN_PENDING_WINDOW` | 7 days |
 | `FEE_GRANT_MAX` | 30 days |
 | `RESOLVER_SETTLE_EXTENSION_MAX` | 365 days past `settle_by_original`, the cap on the Resolver's `extend_settle_by` |
+| `SETTLE_BY_MAX_AHEAD` | 1,095 days (3 years), the furthest ahead of now `create_pool` takes a `settle_by` |
 
 `STOP_INCIDENT_MAX` is gone (Q6): a renewal is bounded by the pending proposal instead (section 8.6).
 
@@ -124,7 +125,7 @@ For a pool `p`:
 - `goal_missed(p)`: a goal pool, `now >= p.goal_by` and not `goal_met(p)`
 - `overdue(p)`: `now >= p.settle_by + p.windows.settle_grace`, and `unallocated(p) > 0` or `p.allocated > p.released`
 
-Sums of times, such as `long_stop` and the extension caps, saturate at the largest `u64`: a pool from before 3.4.0 may hold any `settle_by`, since the Resolver's extension had no cap then, and a deadline must always compute.
+Sums of times, such as `long_stop` and the extension caps, saturate at the largest `u64`: a pool from before 3.4.0 may hold any `settle_by`, since neither `create_pool` nor the Resolver's extension had a bound then, and a deadline must always compute. A pool created from 3.4.0 never reaches it: its latest long stop is `SETTLE_BY_MAX_AHEAD`, `RESOLVER_SETTLE_EXTENSION_MAX` and the longest `long_stop` window after its creation, 2,190 days.
 
 For an award `a`:
 
@@ -440,7 +441,7 @@ Each entrypoint lists the checks it runs, by these names, in this order, before 
 
 - Authorizer: `owner`.
 - Checks: init, stop, pause.
-- Preconditions, where `token` and the fields after it are those of `terms`: `Pool(pid)` is absent (`AlreadyExists`); `token` is registered (`TokenNotSupported`); `owner` passes section 6; `settle_by > now`; `goal` and `goal_by` are both set or both absent; with a goal: `goal > 0`, `now < goal_by < settle_by`, `locked` false, `review_secs` 0; `review_secs <= MAX_REVIEW`; every window within its bounds (section 3); with a manager: it passes section 6 and `manager_allowance >= 0`; without one, `manager_allowance` is 0; last, `fee_bps` follows section 7 (`FeeNotAllowed`), checked after the rest because it consumes a grant. Violations fail `InvalidArgument` unless named.
+- Preconditions, where `token` and the fields after it are those of `terms`: `Pool(pid)` is absent (`AlreadyExists`); `token` is registered (`TokenNotSupported`); `owner` passes section 6; `now < settle_by <= now + SETTLE_BY_MAX_AHEAD`; `goal` and `goal_by` are both set or both absent; with a goal: `goal > 0`, `now < goal_by < settle_by`, `locked` false, `review_secs` 0; `review_secs <= MAX_REVIEW`; every window within its bounds (section 3); with a manager: it passes section 6 and `manager_allowance >= 0`; without one, `manager_allowance` is 0; last, `fee_bps` follows section 7 (`FeeNotAllowed`), checked after the rest because it consumes a grant. Violations fail `InvalidArgument` unless named.
 - Effects: writes the pool from the terms with `cosign = goal.is_some()`, `settle_by_original = settle_by`, `token_issuer` from `Token(token)`, all totals 0, status Open. Consumes the fee grant if one was used. Returns `pid`.
 - Events: `pool_created`, carrying the terms as signed.
 
@@ -1047,6 +1048,7 @@ Where the design had more than one reasonable answer, the choice it makes and wh
 34. `withdraw` takes up to `withdrawable`, which leaves backers covered, instead of refusing every pool a backer paid into (3.1.0). Goal pools follow the same rule rather than staying refused. The limit is the owner's own money nobody was awarded, which backers never had a claim on: the goal counts `backer_funded` only, so a withdrawal can't change `goal_met`; nothing is awarded before the goal is met, so until then the limit is what the owner put in; and `withdraw_contribution` lowers `backer_funded` and `unallocated` by the same amount, so it can't leave another backer short. Refusing goal pools would keep an owner's own contribution stuck until a cancel, and a goal pool can't be locked (item 13). A withdrawal over the limit fails `InsufficientFunds`, as one over `unallocated` did; `WrongState` is left for a locked pool.
 35. `withdraw` is refused while a settlement is pending (`SettlementPending`, the check `raise` and `schedule` use), rather than letting a settlement's `Award` cap itself at `unallocated - backer_funded`. The owner's money is what the Resolver proposed to pay from; capping the award instead would change what a proposed settlement pays after its hash was published, and an owner with no backers could still empty the pool under it. Paying awards at once stays open during the notice, as before. A locked pool still fails `WrongState` first, since only a locked pool can carry a requested settlement.
 36. The Resolver's `extend_settle_by` is capped at `RESOLVER_SETTLE_EXTENSION_MAX`, 365 days past `settle_by_original`, and refused during a stop. Without a cap one Resolver call could set `settle_by` to the largest `u64`, which puts the long stop out of reach and takes away the wind-down invariant 16 gives funders when no role acts. With it, the long stop of a pool is at most 365 days plus its `long_stop` window (730 days at most) after `settle_by_original`. A stop blocks the exits, so an extension during one would move the long stop while funders can't act; the Resolver waits until the stop ends. The owner's path is unchanged and stays open during a pause and a stop, so an owner can still end an overdue ground during a notice (TEST-PLAN S10). The cap only refuses new extensions: a `settle_by` the Resolver set under an earlier version stays.
+37. `create_pool` refuses a `settle_by` more than `SETTLE_BY_MAX_AHEAD`, 3 years, ahead (`InvalidArgument`). Every deadline of a pool counts from `settle_by`, so without a bound an owner could create a pool whose long stop saturates at the largest `u64` and never comes. With item 36, a new pool's latest long stop is 2,190 days after its creation, and no sum of its times saturates. A later version can change the bound for new pools only, as with the window bounds (Q5).
 
 ## 16. Appendix: 1.8.0 key names and event topics
 

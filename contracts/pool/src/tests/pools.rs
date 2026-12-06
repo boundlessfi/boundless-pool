@@ -7,7 +7,8 @@ use crate::errors::PoolError;
 use crate::events;
 use crate::limits::{
     DAY, GOAL_EXTENSION_BOUNDS, LONG_STOP_BOUNDS, MAX_FEE_BPS, MAX_REVIEW,
-    OWNER_SETTLE_EXTENSION_BOUNDS, SETTLEMENT_NOTICE_BOUNDS, SETTLE_GRACE_BOUNDS, STOP_MAX,
+    OWNER_SETTLE_EXTENSION_BOUNDS, RESOLVER_SETTLE_EXTENSION_MAX, SETTLEMENT_NOTICE_BOUNDS,
+    SETTLE_BY_MAX_AHEAD, SETTLE_GRACE_BOUNDS, STOP_MAX,
 };
 use crate::storage;
 use crate::testutils::fixtures::{
@@ -392,6 +393,42 @@ fn settle_by_must_be_in_the_future() {
         PoolError::InvalidArgument
     );
     assert!(accepts(|terms| terms.settle_by = START + 1));
+}
+
+#[test]
+fn settle_by_is_at_most_three_years_ahead() {
+    let limit = START + SETTLE_BY_MAX_AHEAD;
+    assert_eq!(SETTLE_BY_MAX_AHEAD, 1_095 * DAY);
+
+    assert!(accepts(|terms| terms.settle_by = limit));
+    for settle_by in [limit + 1, u64::MAX] {
+        assert_eq!(
+            terms_refusal(|terms| terms.settle_by = settle_by),
+            PoolError::InvalidArgument
+        );
+    }
+}
+
+#[test]
+fn the_latest_long_stop_of_a_new_pool_computes_without_saturating() {
+    let fixture = Fixture::unpaused();
+    let owner = fixture.account();
+    let (_, long_stop_max) = LONG_STOP_BOUNDS.into_inner();
+    let mut terms = fixture.terms();
+    terms.settle_by = START + SETTLE_BY_MAX_AHEAD;
+    terms.windows.long_stop = long_stop_max;
+    let pid = fixture.create(&owner, &terms);
+
+    fixture.client.extend_settle_by(
+        &fixture.resolver,
+        &pid,
+        &(terms.settle_by + RESOLVER_SETTLE_EXTENSION_MAX),
+    );
+
+    assert_eq!(
+        fixture.client.get_pool(&pid).unwrap().long_stop(),
+        START + (1_095 + 365 + 730) * DAY
+    );
 }
 
 #[test]
