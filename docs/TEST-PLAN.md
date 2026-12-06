@@ -256,6 +256,8 @@ The same day it was upgraded in place again, to the 3.2.1 `--features testnet` b
 
 On 5 Dec 2026 it was upgraded in place to the 3.3.0 `--features testnet` build (`05d4ed7b...`, built at `5d62e1a`; upload `7718cf10...`, `propose_upgrade` `e6475b23...`, `apply_upgrade` `ed940f10...`). `version()` read 3.3.0, `config()` read the same, and `get_pool` of each of its 85 pools (68 open, 17 cancelled; 84 at 250 bps and one at 100 from a fee grant) read the same, field by field, before and after. A `create_pool` at 1,001 bps failed `FeeNotAllowed` in simulation; one at 500 bps, `FromRelease`, with no grant landed (`c7a273b8...`), the owner funded it 1 USDC (`9d8b9515...`) and awarded it paid at once (`9940d13c...`): the fee account took 0.05 and the recipient 0.95.
 
+On 6 Dec 2026 it was upgraded in place to the 3.4.0 `--features testnet` build (`fb17e9f8...`, built from a clean archive of `1de2199`; upload `4ae972eb...`, `propose_upgrade` `5397ac82...`, `apply_upgrade` `862ca870...`). `version()` read 3.4.0, `config()` read the same, `guardian()`, `guardian_pending()` and `resolver_pending()` read none, and `get_pool` of each of its 96 pools (78 open, 18 cancelled) read the same, field by field, before and after.
+
 | ID | Case | Expect | Test |
 |---|---|---|---|
 | R1 | Drained state read through 1.8.0: every event terminal, nothing owed, no `CancellationState` or `UnclaimedRefund`, token whitelist empty, paused | The section 12.4 conditions hold | `replay::drain::the_drain_through_1_8_0_leaves_what_the_upgrade_needs`, which also drains twice to show a drained capture needs nothing |
