@@ -18,7 +18,10 @@ use soroban_sdk::{
 use super::events_v1_8_0;
 use super::fixtures::{missing_account, muxed, plain, trustline, Fixture, DEFAULT_FEE_BPS};
 use crate::errors::PoolError;
-use crate::limits::{BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MIN_TIMELOCK, STOP_MAX};
+use crate::limits::{
+    BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MIN_TIMELOCK, RESOLVER_SETTLE_EXTENSION_MAX,
+    STOP_MAX,
+};
 use crate::releases;
 use crate::storage;
 use crate::types::{
@@ -1597,6 +1600,12 @@ impl World {
                 "invariant 13"
             );
             assert!(new.settle_by >= old.settle_by, "invariant 10");
+            if new.settle_by != old.settle_by {
+                assert!(
+                    new.settle_by <= new.settle_by_original + RESOLVER_SETTLE_EXTENSION_MAX,
+                    "invariant 10"
+                );
+            }
             assert!(new.goal_by >= old.goal_by, "invariant 10");
             assert!(new.manager_allocated >= old.manager_allocated);
             if new.locked {

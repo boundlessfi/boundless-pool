@@ -4,6 +4,8 @@ use soroban_sdk::{Address, BytesN, Env};
 use crate::access;
 use crate::errors::PoolError;
 use crate::events;
+use crate::limits::RESOLVER_SETTLE_EXTENSION_MAX;
+use crate::stop;
 use crate::storage;
 
 pub(crate) fn extend_settle_by(
@@ -16,19 +18,25 @@ pub(crate) fn extend_settle_by(
     let mut pool = access::open_pool(env, &pid)?;
     // An owner that is also the Resolver is held to the owner's cap.
     let by_resolver = by != pool.owner;
-    let holder = if by_resolver {
-        storage::resolver(env)
+    // The owner's path stays open during a stop, so an owner can still end an
+    // overdue ground during a notice. The Resolver's waits the stop out.
+    if by_resolver && stop::holds(env) {
+        return Err(PoolError::Stopped);
+    }
+    let (holder, extension_max) = if by_resolver {
+        (storage::resolver(env), RESOLVER_SETTLE_EXTENSION_MAX)
     } else {
-        Some(pool.owner.clone())
+        (
+            Some(pool.owner.clone()),
+            pool.windows.owner_settle_extension_max,
+        )
     };
     access::authorize(&by, holder)?;
     if to <= pool.settle_by {
         return Err(PoolError::InvalidArgument);
     }
-    let owner_cap = pool
-        .settle_by_original
-        .saturating_add(pool.windows.owner_settle_extension_max);
-    if !by_resolver && to > owner_cap {
+    // Both caps count from the original date, so the long stop stays in reach.
+    if to > pool.settle_by_original.saturating_add(extension_max) {
         return Err(PoolError::LimitExceeded);
     }
 

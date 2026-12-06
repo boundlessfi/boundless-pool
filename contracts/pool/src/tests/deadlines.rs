@@ -3,11 +3,12 @@ use soroban_sdk::{Address, BytesN};
 
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::{DAY, STOP_MAX};
+use crate::limits::{DAY, RESOLVER_SETTLE_EXTENSION_MAX, STOP_MAX};
 use crate::testutils::fixtures::{contract_error, Fixture, GOAL_BY, SETTLE_BY, START};
-use crate::types::PoolTerms;
+use crate::types::{CancelReason, PoolStatus, PoolTerms};
 
 const OWNER_CAP: u64 = SETTLE_BY + 90 * DAY;
+const RESOLVER_CAP: u64 = SETTLE_BY + RESOLVER_SETTLE_EXTENSION_MAX;
 const GOAL_CAP: u64 = GOAL_BY + 30 * DAY;
 
 fn settle_by_refusal(fixture: &Fixture, by: &Address, pid: &BytesN<32>, to: u64) -> PoolError {
@@ -64,7 +65,7 @@ fn the_owner_extensions_stop_at_the_owner_cap() {
 fn the_resolver_extends_settle_by_past_the_owner_cap() {
     let fixture = Fixture::unpaused();
     let pid = fixture.create(&fixture.account(), &fixture.terms());
-    let to = OWNER_CAP + 365 * DAY;
+    let to = OWNER_CAP + DAY;
 
     fixture
         .client
@@ -84,6 +85,77 @@ fn the_resolver_extends_settle_by_past_the_owner_cap() {
         })]
     );
     assert_eq!(fixture.client.get_pool(&pid).unwrap().settle_by, to);
+}
+
+#[test]
+fn the_resolver_extensions_stop_a_year_past_the_original_settle_by() {
+    let fixture = Fixture::unpaused();
+    let owner = fixture.account();
+    let pid = fixture.create(&owner, &fixture.terms());
+    let resolver = &fixture.resolver;
+    fixture.client.extend_settle_by(&owner, &pid, &OWNER_CAP);
+    fixture
+        .client
+        .extend_settle_by(resolver, &pid, &(RESOLVER_CAP - DAY));
+
+    fixture
+        .client
+        .extend_settle_by(resolver, &pid, &RESOLVER_CAP);
+
+    for to in [RESOLVER_CAP + 1, u64::MAX] {
+        assert_eq!(
+            settle_by_refusal(&fixture, resolver, &pid, to),
+            PoolError::LimitExceeded
+        );
+        assert_eq!(
+            settle_by_refusal(&fixture, &owner, &pid, to),
+            PoolError::LimitExceeded
+        );
+    }
+    let pool = fixture.client.get_pool(&pid).unwrap();
+    assert_eq!(pool.settle_by, RESOLVER_CAP);
+    assert_eq!(pool.settle_by_original, SETTLE_BY);
+}
+
+#[test]
+fn the_long_stop_stays_in_reach_after_the_resolvers_longest_extension() {
+    let fixture = Fixture::unpaused();
+    fixture.accept_fees();
+    let owner = fixture.holder(2_000);
+    let pid = fixture.create(
+        &owner,
+        &PoolTerms {
+            locked: true,
+            ..fixture.terms()
+        },
+    );
+    fixture.fund(&pid, &owner, 1_000);
+    fixture
+        .client
+        .extend_settle_by(&fixture.resolver, &pid, &RESOLVER_CAP);
+    let long_stop = fixture.client.get_pool(&pid).unwrap().long_stop();
+    assert_eq!(long_stop, RESOLVER_CAP + 365 * DAY);
+    fixture.set_time(long_stop);
+
+    fixture.env.set_auths(&[]);
+    fixture.client.cancel(&pid);
+    fixture.env.mock_all_auths();
+
+    assert_eq!(
+        fixture.emitted(),
+        [fixture.event(events::Cancelled {
+            pid: pid.clone(),
+            reason: CancelReason::LongStop,
+            refundable: 0,
+            residual: 1_000,
+            residual_paid: 1_000,
+        })]
+    );
+    assert_eq!(
+        fixture.client.get_pool(&pid).unwrap().status,
+        PoolStatus::Cancelled
+    );
+    fixture.assert_books();
 }
 
 #[test]
@@ -132,7 +204,7 @@ fn only_the_owner_and_the_resolver_extend_settle_by() {
 }
 
 #[test]
-fn extend_settle_by_runs_during_a_pause_and_a_stop() {
+fn the_owner_extends_settle_by_during_a_pause_and_a_stop() {
     let fixture = Fixture::unpaused();
     let owner = fixture.account();
     let pid = fixture.create(&owner, &fixture.terms());
@@ -142,13 +214,34 @@ fn extend_settle_by_runs_during_a_pause_and_a_stop() {
     fixture
         .client
         .extend_settle_by(&owner, &pid, &(SETTLE_BY + DAY));
-    fixture
-        .client
-        .extend_settle_by(&fixture.resolver, &pid, &(SETTLE_BY + 2 * DAY));
 
     assert_eq!(
         fixture.client.get_pool(&pid).unwrap().settle_by,
-        SETTLE_BY + 2 * DAY
+        SETTLE_BY + DAY
+    );
+}
+
+#[test]
+fn the_resolver_extends_settle_by_during_a_pause_but_not_a_stop() {
+    let fixture = Fixture::unpaused();
+    let pid = fixture.create(&fixture.account(), &fixture.terms());
+    let resolver = &fixture.resolver;
+    fixture.client.pause_entries(&fixture.admin);
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+
+    assert_eq!(
+        settle_by_refusal(&fixture, resolver, &pid, SETTLE_BY + DAY),
+        PoolError::Stopped
+    );
+    assert_eq!(fixture.client.get_pool(&pid).unwrap().settle_by, SETTLE_BY);
+    fixture.client.lift_stop(&fixture.admin);
+    fixture
+        .client
+        .extend_settle_by(resolver, &pid, &(SETTLE_BY + DAY));
+
+    assert_eq!(
+        fixture.client.get_pool(&pid).unwrap().settle_by,
+        SETTLE_BY + DAY
     );
 }
 
