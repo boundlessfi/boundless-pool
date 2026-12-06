@@ -250,6 +250,13 @@ impl Fixture {
         }
     }
 
+    /// A G holding `amount` of XLM, in stroops.
+    pub fn native_holder(&self, amount: i64) -> Address {
+        let holder = missing_account(&self.env);
+        write_account(&self.env, &holder, 0, amount);
+        holder
+    }
+
     pub fn accept_fees(&self) {
         trustline(&self.env, &self.fee_account, &self.usdc, true);
     }
@@ -477,7 +484,13 @@ impl Fixture {
     /// `function`. The host records a call before it runs, so a call the token
     /// refused and rolled back is listed too.
     pub fn token_calls(&self, function: &str) -> std::vec::Vec<std::vec::Vec<ScVal>> {
-        let ScAddress::Contract(token) = ScAddress::from(&self.usdc.address()) else {
+        self.calls_to(&self.usdc.address(), function)
+    }
+
+    /// The arguments of each call the last invocation made to `token`'s
+    /// `function`, a refused one included.
+    pub fn calls_to(&self, token: &Address, function: &str) -> std::vec::Vec<std::vec::Vec<ScVal>> {
+        let ScAddress::Contract(token) = ScAddress::from(token) else {
             panic!("not a contract");
         };
         let events = self.env.host().get_events().unwrap().0;
@@ -500,6 +513,18 @@ impl Fixture {
                 })
             })
             .collect()
+    }
+
+    /// The pool's questions to `token` and its transfers out of the pool in
+    /// the last invocation, whether or not a transfer landed.
+    pub fn asked_and_tried(&self, token: &Address) -> (usize, usize) {
+        let pool = ScVal::Address(ScAddress::from(&self.pool));
+        let tried = self
+            .calls_to(token, "transfer")
+            .iter()
+            .filter(|args| args[0] == pool)
+            .count();
+        (self.calls_to(token, "authorized").len(), tried)
     }
 
     pub fn event(&self, event: impl Event) -> ContractEvent {
@@ -602,6 +627,10 @@ pub fn account(env: &Env) -> Address {
 }
 
 pub fn open_account(env: &Env, account: &Address, flags: u32) {
+    write_account(env, account, flags, 0);
+}
+
+fn write_account(env: &Env, account: &Address, flags: u32, balance: i64) {
     let account_id = AccountId::try_from(account).unwrap();
     add_entry(
         env,
@@ -610,7 +639,7 @@ pub fn open_account(env: &Env, account: &Address, flags: u32) {
         }),
         LedgerEntryData::Account(AccountEntry {
             account_id,
-            balance: 0,
+            balance,
             seq_num: SequenceNumber(0),
             num_sub_entries: 0,
             inflation_dest: None,

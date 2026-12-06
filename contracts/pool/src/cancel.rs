@@ -40,13 +40,14 @@ pub(crate) fn close(
     // A residual the owner cannot take is held for claim_residual, so the owner
     // can never block the backers' refunds.
     let owner = MuxedAddress::from(&pool.owner);
-    let residual_paid = if residual > 0 && !transfer::try_send(env, &pool.token, &owner, residual) {
-        pool.residual_held = residual;
-        storage::set_pool(env, pid, pool);
-        0
-    } else {
-        residual
-    };
+    let residual_paid =
+        if residual > 0 && !transfer::try_send_if_authorized(env, &pool.token, &owner, residual) {
+            pool.residual_held = residual;
+            storage::set_pool(env, pid, pool);
+            0
+        } else {
+            residual
+        };
     events::Cancelled {
         pid: pid.clone(),
         reason,
@@ -97,7 +98,7 @@ pub(crate) fn refund(env: &Env, pid: BytesN<32>, items: Vec<RefundItem>) -> Resu
         };
         storage::set_contribution(env, &pid, &item.from, &item.contribution, &closed);
         let to = MuxedAddress::from(&item.from);
-        if paid > 0 && !transfer::try_send(env, &pool.token, &to, paid) {
+        if paid > 0 && !transfer::try_send_if_authorized(env, &pool.token, &to, paid) {
             storage::set_contribution(env, &pid, &item.from, &item.contribution, &open);
             continue;
         }

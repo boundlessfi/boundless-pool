@@ -448,6 +448,7 @@ struct Step<'a> {
 
 #[derive(Default)]
 struct Payouts {
+    transfers_out: usize,
     expected: Vec<Flow>,
     paid: Vec<Flow>,
     fees: i128,
@@ -462,7 +463,11 @@ struct Payouts {
 
 impl World {
     fn new(fixture: Fixture, kinds: &[Kind]) -> World {
+        // Two payees the issuer can deauthorize also back pools, so a refund
+        // can meet a receiver the token refuses.
         let contract = fixture.deployed_contract();
+        fixture.mint(&contract, FUNDS);
+        let flaky = fixture.holder(FUNDS);
         let usable = |to: MuxedAddress, repair: Repair| Payee {
             to,
             refused: false,
@@ -479,7 +484,7 @@ impl World {
             usable(muxed(&fixture.holder(0)), Repair::None),
             usable(plain(&contract), Repair::Authorization),
             usable(muxed(&contract), Repair::None),
-            usable(plain(&fixture.holder(0)), Repair::Authorization),
+            usable(plain(&flaky), Repair::Authorization),
             usable(plain(&fixture.resolver), Repair::None),
             refused(plain(&fixture.usdc_issuer())),
             refused(plain(&fixture.pool)),
@@ -491,13 +496,11 @@ impl World {
             refused: true,
             repair: Repair::Trustline,
         });
-        let backer_contract = fixture.deployed_contract();
-        fixture.mint(&backer_contract, FUNDS);
         let backers = vec![
             fixture.holder(FUNDS),
             fixture.holder(FUNDS),
-            fixture.holder(FUNDS),
-            backer_contract,
+            flaky,
+            contract,
         ];
         let mut world = World {
             stranger: fixture.account(),
@@ -1225,25 +1228,33 @@ impl World {
                 result
             }
             Op::Break(payee) => {
-                let payee = &self.payees[pick(&self.payees, &payee)?];
-                if payee.repair != Repair::Authorization {
-                    return None;
-                }
-                self.fixture.deauthorize(&payee.to.address());
+                // A payee, which may also back a pool, or a pool's owner.
+                let breakable = self.breakable();
+                let holder = breakable[pick(&breakable, &payee)?].clone();
+                self.fixture.deauthorize(&holder);
                 return None;
             }
             Op::Fix(payee) => {
                 let snapshot = self.snapshot();
-                let holding: Vec<usize> = (0..self.payees.len())
-                    .filter(|index| {
-                        let base = self.payees[*index].to.address();
-                        snapshot
-                            .awards
-                            .iter()
-                            .any(|award| award.held > 0 && award.recipient.address() == base)
-                    })
-                    .collect();
-                let index = self.choose(&payee, &holding, self.payees.len())?;
+                let payees = self.payees.len();
+                let count = payees + self.pools.len();
+                let waiting: Vec<usize> =
+                    (0..count)
+                        .filter(|index| match index.checked_sub(payees) {
+                            None => {
+                                let base = self.payees[*index].to.address();
+                                snapshot.awards.iter().any(|award| {
+                                    award.held > 0 && award.recipient.address() == base
+                                }) || self.awaits_refund(&snapshot, &base)
+                            }
+                            Some(pool) => snapshot.pools[pool].residual_held > 0,
+                        })
+                        .collect();
+                let index = self.choose(&payee, &waiting, count)?;
+                if let Some(pool) = index.checked_sub(payees) {
+                    self.fixture.reauthorize(&self.pools[pool].owner);
+                    return None;
+                }
                 let holder = self.payees[index].to.address();
                 match self.payees[index].repair {
                     Repair::None => {}
@@ -1312,6 +1323,26 @@ impl World {
             .chain(refused.then_some(owner))
             .collect();
         candidates[index.index(candidates.len())].clone()
+    }
+
+    fn breakable(&self) -> Vec<Address> {
+        self.payees
+            .iter()
+            .filter(|payee| payee.repair == Repair::Authorization)
+            .map(|payee| payee.to.address())
+            .chain(self.pools.iter().map(|case| case.owner.clone()))
+            .collect()
+    }
+
+    fn awaits_refund(&self, snapshot: &Snapshot, holder: &Address) -> bool {
+        self.contributions
+            .iter()
+            .zip(&snapshot.contributions)
+            .any(|((pool, from, _), record)| {
+                from == holder
+                    && record.refunded.is_none()
+                    && snapshot.pools[*pool].status == PoolStatus::Cancelled
+            })
     }
 
     fn choose(&self, (guided, index): &Target, fitting: &[usize], all: usize) -> Option<usize> {
@@ -1737,6 +1768,7 @@ impl World {
                             muxed_id(field(data, "to_muxed_id")),
                         ),
                     };
+                    payouts.transfers_out += 1;
                     if to == fee_account {
                         payouts.fees_paid += amount;
                     } else {
@@ -1783,21 +1815,10 @@ impl World {
                 "invariant 19"
             );
         }
-        // No payee here is at its trustline limit, so every transfer the pool
-        // tries to a payee is one the token accepts.
-        let payees: Vec<ScAddress> = self
-            .payees
-            .iter()
-            .map(|payee| ScAddress::from(&payee.to.address()))
-            .filter(|payee| *payee != fee_account)
-            .collect();
-        let landed = payouts
-            .paid
-            .iter()
-            .filter(|flow| payees.contains(&flow.to))
-            .count();
-        let tried = step.tried.iter().filter(|to| payees.contains(to)).count();
-        assert_eq!(tried, landed, "invariant 23");
+        // Nobody here is at a trustline limit, so in a call that lands every
+        // transfer the pool tries, to a payee, a funder, an owner or the fee
+        // account, is one the token accepts: the token is asked first.
+        assert_eq!(step.tried.len(), payouts.transfers_out, "invariant 23");
         for flow in payouts.expected {
             let matched = payouts.paid.iter().position(|paid| *paid == flow);
             payouts.paid.remove(matched.expect("invariant 19"));
@@ -2152,22 +2173,18 @@ impl World {
                 });
                 assert_eq!(result, Ok(()), "invariant 16");
             }
-            let refunds: Vec<RefundItem> = self
-                .contributions
-                .iter()
-                .filter(|(of, _, _)| *of == pool)
-                .map(|(_, from, contribution)| RefundItem {
-                    from: from.clone(),
-                    contribution: contribution.clone(),
-                })
-                .collect();
-            for batch in refunds.chunks(MAX_BATCH as usize) {
-                let items = HostVec::from_slice(self.env(), batch);
-                let result = self.step(true, Act::Other, Vec::new(), |fixture| {
-                    outcome(fixture.client.try_refund(&pid, &items))
-                });
-                assert_eq!(result, Ok(()), "invariant 16");
-            }
+            self.refund_all(pool);
+        }
+        // A backer the issuer deauthorized is left open, with no transfer
+        // tried, and takes its refund once the issuer restores it; nobody with
+        // a role is needed either way.
+        self.env().mock_all_auths();
+        for holder in self.breakable() {
+            self.fixture.reauthorize(&holder);
+        }
+        self.env().set_auths(&[]);
+        for pool in 0..self.pools.len() {
+            self.refund_all(pool);
         }
         let snapshot = self.snapshot();
         for ((pool, from, _), record) in self.contributions.iter().zip(&snapshot.contributions) {
@@ -2179,6 +2196,26 @@ impl World {
             if *from != self.pools[*pool].owner {
                 assert!(record.refunded.is_some(), "invariant 16");
             }
+        }
+    }
+
+    fn refund_all(&mut self, pool: usize) {
+        let pid = self.pools[pool].pid.clone();
+        let refunds: Vec<RefundItem> = self
+            .contributions
+            .iter()
+            .filter(|(of, _, _)| *of == pool)
+            .map(|(_, from, contribution)| RefundItem {
+                from: from.clone(),
+                contribution: contribution.clone(),
+            })
+            .collect();
+        for batch in refunds.chunks(MAX_BATCH as usize) {
+            let items = HostVec::from_slice(self.env(), batch);
+            let result = self.step(true, Act::Other, Vec::new(), |fixture| {
+                outcome(fixture.client.try_refund(&pid, &items))
+            });
+            assert_eq!(result, Ok(()), "invariant 16");
         }
     }
 }

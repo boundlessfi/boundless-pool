@@ -300,6 +300,51 @@ fn fee_deferred_is_emitted_only_when_a_fee_is_owed() {
     fixture.assert_books();
 }
 
+// The fee account is asked first, like a payee, so a fee it can't take is owed
+// with no transfer tried, even on a payout that is itself held.
+#[test]
+fn a_fee_the_token_refuses_is_owed_without_a_transfer() {
+    let fixture = Fixture::unpaused();
+    let usdc = fixture.usdc.address();
+    let owner = fixture.holder(2_000);
+    let pid = fixture.create(&owner, &fixture.terms());
+
+    fixture.fund(&pid, &owner, 400);
+    assert_eq!(fixture.asked_and_tried(&usdc), (1, 0));
+    assert_eq!(fixture.client.fee_owed(&usdc), 10);
+
+    let terms = PoolTerms {
+        fee_mode: FeeMode::FromRelease,
+        ..fixture.terms()
+    };
+    let released = fixture.create(&owner, &terms);
+    fixture.fund(&released, &owner, 1_000);
+    let held = fixture.paid_item(&fixture.account(), 600);
+    fixture.award(&owner, &released, [held.clone()]);
+    assert_eq!(fixture.asked_and_tried(&usdc), (2, 0));
+    assert_eq!(fixture.client.fee_owed(&usdc), 10 + 15);
+    // What is owed stays in the contract, beside the held payout.
+    assert_eq!(fixture.balance(&fixture.pool), 400 + 10 + 1_000);
+    fixture.assert_books();
+
+    let wallet = fixture.deployed_contract();
+    fixture.mint(&wallet, 1);
+    fixture.deauthorize(&wallet);
+    fixture.client.set_fee_account(&fixture.admin, &wallet);
+    fixture.fund(&pid, &owner, 200);
+    assert_eq!(fixture.asked_and_tried(&usdc), (1, 0));
+    assert_eq!(
+        fixture.emitted().events()[0],
+        fixture.event(fee_deferred(&fixture, 5))
+    );
+    fixture.reauthorize(&wallet);
+    fixture.fund(&pid, &owner, 200);
+    assert_eq!(fixture.asked_and_tried(&usdc), (1, 1));
+    assert_eq!(fixture.balance(&wallet), 1 + 5);
+    assert_eq!(fixture.client.fee_owed(&usdc), 10 + 15 + 5);
+    fixture.assert_books();
+}
+
 #[test]
 fn owed_fees_go_to_the_current_fee_account() {
     let fixture = Fixture::unpaused();

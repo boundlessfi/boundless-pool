@@ -125,10 +125,7 @@ fn claimed(prizes: &Prizes, item: &AwardItem, paid: i128) -> events::Claimed {
 // The pool's questions to the token and its transfer attempts in the last
 // call, whether or not a transfer landed.
 fn asked_and_tried(fixture: &Fixture) -> (usize, usize) {
-    (
-        fixture.token_calls("authorized").len(),
-        fixture.token_calls("transfer").len(),
-    )
+    fixture.asked_and_tried(&fixture.usdc.address())
 }
 
 // The Stellar Asset Contract's key for a contract's balance.
@@ -682,8 +679,9 @@ fn a_c_the_issuer_deauthorized_is_held_without_a_transfer() {
 
     prizes.award([item.clone()]);
 
-    // The one transfer is the fee's.
-    assert_eq!(asked_and_tried(fixture), (1, 1));
+    // The token is asked about the fee account and the wallet, and the one
+    // transfer is the fee's.
+    assert_eq!(asked_and_tried(fixture), (2, 1));
     assert_eq!(
         fixture.emitted(),
         [
@@ -737,7 +735,8 @@ fn a_g_with_a_trustline_is_paid_after_the_token_is_asked() {
 
     prizes.award([item.clone()]);
 
-    assert_eq!(asked_and_tried(fixture), (1, 2));
+    // The fee account is asked before the fee, and the winner before its pay.
+    assert_eq!(asked_and_tried(fixture), (2, 2));
     assert_eq!(
         fixture.emitted(),
         [fixture.event(awarded(&prizes, &item, 10, 390))]
