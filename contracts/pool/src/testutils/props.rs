@@ -17,6 +17,7 @@ use soroban_sdk::{
 
 use super::events_v1_8_0;
 use super::fixtures::{missing_account, muxed, plain, trustline, Fixture, DEFAULT_FEE_BPS};
+use crate::awards;
 use crate::errors::PoolError;
 use crate::limits::{
     BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MIN_TIMELOCK, RESOLVER_SETTLE_EXTENSION_MAX,
@@ -536,7 +537,7 @@ impl World {
     fn seed_award(&mut self, pool: usize) {
         let recipient = self.payees[pool % 3].to.clone();
         let item = AwardItem {
-            award: self.fixture.hash(),
+            award: self.fixture.award_id(),
             recipient: recipient.clone(),
             amount: 2_000,
             pay_now: false,
@@ -723,7 +724,10 @@ impl World {
     fn track(&mut self, track: Track) {
         match track {
             Track::Pool(case) => self.pools.push(case),
-            Track::Award(pool, id) => self.awards.push((pool, id)),
+            Track::Award(pool, id) => {
+                assert!(!awards::is_settlement_award_id(&id), "invariant 7");
+                self.awards.push((pool, id));
+            }
             Track::Entry(pool, award, id) => self.entries.push((pool, award, id)),
             Track::Contribution(pool, from, id) => self.contributions.push((pool, from, id)),
             Track::Proposal(proposal) => self.proposals.push(proposal),
@@ -734,6 +738,7 @@ impl World {
                         storage::award_exists(self.env(), &pid, &id)
                     });
                     if exists && !self.awards.contains(&(pool, id.clone())) {
+                        assert!(awards::is_settlement_award_id(&id), "invariant 7");
                         self.awards.push((pool, id));
                     }
                 }
@@ -791,9 +796,14 @@ impl World {
                 let amount = amount.of(self.snapshot().pools[pool].unallocated().unwrap());
                 let earlier = self.pool_awards(pool).first().copied();
                 let reused = earlier
-                    .filter(|_| reuse)
+                    .filter(|_| reuse && !due)
                     .map(|award| self.awards[award].1.clone());
-                let award = reused.clone().unwrap_or_else(|| self.fixture.hash());
+                // Rarely an id the pool has, or one settlements reserve.
+                let award = match &reused {
+                    Some(id) => id.clone(),
+                    None if reuse && due => self.fixture.settlement_award_id(),
+                    None => self.fixture.award_id(),
+                };
                 let schedule = if due && amount > 1 && amount < FUNDS {
                     let first = amount / 2;
                     soroban_sdk::vec![
@@ -1545,11 +1555,24 @@ impl World {
                 }
             }
             let action = match kind {
-                0 => Some(SettlementAction::Award(
-                    self.fixture.hash(),
-                    self.recipient(pool, &(false, *index)),
-                    *amount,
-                )),
+                0 => {
+                    // Mostly a fresh reserved id; rarely one the pool's awards
+                    // have, which execution refuses, or this settlement's
+                    // last, which it skips.
+                    let id = match index.index(8) {
+                        0 => pick(&awards, index).map(|award| self.awards[awards[award]].1.clone()),
+                        1 => actions.iter().rev().find_map(|action| match action {
+                            SettlementAction::Award(id, ..) => Some(id),
+                            _ => None,
+                        }),
+                        _ => None,
+                    };
+                    Some(SettlementAction::Award(
+                        id.unwrap_or_else(|| self.fixture.settlement_award_id()),
+                        self.recipient(pool, &(false, *index)),
+                        *amount,
+                    ))
+                }
                 1 => entry_ids(index)
                     .map(|(award, release)| SettlementAction::PayRequest(award, release)),
                 2 => {
@@ -1696,12 +1719,30 @@ impl World {
                 );
             }
             Act::Settle(proposal) => {
-                let executable_at = self.proposals[*proposal].proposed_at + NOTICE;
+                let Proposal {
+                    pool,
+                    actions,
+                    proposed_at,
+                    ..
+                } = &self.proposals[*proposal];
+                let executable_at = proposed_at + NOTICE;
                 assert!(
                     after.now >= executable_at
                         && after.now < executable_at + SETTLEMENT_EXECUTE_WINDOW,
                     "invariant 14"
                 );
+                // Awards made before the call are those made before the
+                // proposal: only a settlement makes one under a reserved id.
+                let earlier = &self.awards[..before.awards.len()];
+                for action in actions.iter() {
+                    if let SettlementAction::Award(id, ..) = action {
+                        assert!(
+                            awards::is_settlement_award_id(&id)
+                                && !earlier.contains(&(*pool, id.clone())),
+                            "invariant 7"
+                        );
+                    }
+                }
             }
             Act::Expire(proposal) => {
                 let Proposal { pool, id, .. } = &self.proposals[*proposal];

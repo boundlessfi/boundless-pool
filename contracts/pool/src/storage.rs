@@ -36,6 +36,8 @@ pub enum PoolKey {
     Contribution(BytesN<32>, Address, BytesN<32>),
     Scheduled(BytesN<32>, BytesN<32>, BytesN<32>),
     Settlement(BytesN<32>, BytesN<32>),
+    // Written by a proposal from 3.4.0, whose award ids must be reserved ones.
+    SettlementAwardIds(BytesN<32>, BytesN<32>),
 }
 
 #[contracttype]
@@ -371,4 +373,24 @@ pub(crate) fn set_settlement(
     record: &Settlement,
 ) {
     set_persistent(env, &settlement_key(pid, settlement), record);
+}
+
+fn settlement_award_ids_key(pid: &BytesN<32>, settlement: &BytesN<32>) -> PoolKey {
+    PoolKey::SettlementAwardIds(pid.clone(), settlement.clone())
+}
+
+pub(crate) fn settlement_award_ids_reserved(
+    env: &Env,
+    pid: &BytesN<32>,
+    settlement: &BytesN<32>,
+) -> bool {
+    get_persistent(env, &settlement_award_ids_key(pid, settlement)).unwrap_or(false)
+}
+
+pub(crate) fn set_settlement_award_ids_reserved(
+    env: &Env,
+    pid: &BytesN<32>,
+    settlement: &BytesN<32>,
+) {
+    set_persistent(env, &settlement_award_ids_key(pid, settlement), &true);
 }

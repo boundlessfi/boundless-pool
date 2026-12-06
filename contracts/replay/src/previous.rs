@@ -231,7 +231,9 @@ impl Overdue {
         let cofunder = fixture.holder(1_025);
         let contribution = fixture.fund(&pid, &cofunder, 1_000);
         let builder = fixture.holder(0);
-        let award = fixture.hash();
+        // An ordinary id, as settlements used before 3.4.0 reserved one; the
+        // settlement keeps it after the upgrade.
+        let award = fixture.award_id();
         let actions = fixture.actions([
             SettlementAction::Award(award.clone(), plain(&builder), 1_000),
             SettlementAction::Cancel,

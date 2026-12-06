@@ -379,6 +379,46 @@ fn an_award_batch_holds_one_to_max_batch_items() {
     fixture.assert_books();
 }
 
+// Settlements award under ids whose first byte is 0xFF, so neither the owner
+// nor the manager can create one; the byte below is an ordinary id.
+#[test]
+fn award_ids_whose_first_byte_is_0xff_are_left_to_settlements() {
+    let program = Program::unlocked();
+    let fixture = &program.fixture;
+    let winner = fixture.holder(0);
+    let under = |first: u8, rest: u8| {
+        let mut id = [rest; 32];
+        id[0] = first;
+        AwardItem {
+            award: BytesN::from_array(&fixture.env, &id),
+            ..fixture.item(&winner, 100)
+        }
+    };
+    let (lowest, highest) = (under(0xFF, 0x00), under(0xFF, 0xFF));
+
+    for reserved in [&lowest, &highest] {
+        assert_eq!(
+            program.refusal([reserved.clone()]),
+            PoolError::InvalidArgument
+        );
+        assert_eq!(
+            program.refusal_by(&program.manager, [reserved.clone()]),
+            PoolError::InvalidArgument
+        );
+    }
+    assert_eq!(
+        program.refusal([fixture.item(&winner, 100), highest.clone()]),
+        PoolError::InvalidArgument
+    );
+    assert_eq!(program.record(&lowest), None);
+    assert_eq!(program.allocated(), 0);
+
+    let ordinary = under(0xFE, 0xFF);
+    program.award([ordinary.clone()]);
+    assert_eq!(program.record(&ordinary).unwrap().amount, 100);
+    fixture.assert_books();
+}
+
 #[test]
 fn award_refusals() {
     let program = Program::unlocked();

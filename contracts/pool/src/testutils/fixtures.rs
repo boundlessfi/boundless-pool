@@ -23,7 +23,7 @@ use soroban_sdk::{
 
 use super::books::Books;
 use crate::errors::PoolError;
-use crate::limits::{DAY, MIN_TIMELOCK};
+use crate::limits::{DAY, MIN_TIMELOCK, SETTLEMENT_AWARD_ID_BYTE};
 use crate::storage::PoolKey;
 use crate::types::{
     AwardItem, FeeMode, Ground, Pool, PoolConfig, PoolStatus, PoolTerms, PoolWindows,
@@ -299,6 +299,23 @@ impl Fixture {
         BytesN::random(&self.env)
     }
 
+    /// An id `award` takes: its first byte is never the one settlements
+    /// reserve.
+    pub fn award_id(&self) -> BytesN<32> {
+        let mut id = self.hash().to_array();
+        if id[0] == SETTLEMENT_AWARD_ID_BYTE {
+            id[0] = 0;
+        }
+        BytesN::from_array(&self.env, &id)
+    }
+
+    /// An id for a settlement `Award` action, under the reserved first byte.
+    pub fn settlement_award_id(&self) -> BytesN<32> {
+        let mut id = self.hash().to_array();
+        id[0] = SETTLEMENT_AWARD_ID_BYTE;
+        BytesN::from_array(&self.env, &id)
+    }
+
     pub fn text(&self, text: &str) -> String {
         String::from_str(&self.env, text)
     }
@@ -386,7 +403,7 @@ impl Fixture {
 
     pub fn item_to(&self, recipient: &MuxedAddress, amount: i128) -> AwardItem {
         AwardItem {
-            award: self.hash(),
+            award: self.award_id(),
             recipient: recipient.clone(),
             amount,
             pay_now: false,
