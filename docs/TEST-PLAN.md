@@ -153,6 +153,14 @@ Each row is one scenario. "Expect" lists what the test asserts beyond the model'
 | L6 | The owner extends `settle_by` to its cap; the Resolver extends it to `settle_by_original + 365 days`, then asks for one second more and for the largest `u64`, and the owner asks for the same; on a locked pool the Resolver extends to its cap and the new long stop passes | Each extension lands; `LimitExceeded` four times and `settle_by` stays at the cap; the long stop is 365 days after it and a stranger cancels there with no signature (reason LongStop) | `deadlines::the_resolver_extensions_stop_a_year_past_the_original_settle_by`, `deadlines::the_long_stop_stays_in_reach_after_the_resolvers_longest_extension` |
 | L7 | During a pause and a stop the owner and the Resolver extend `settle_by`; the stop is lifted, the pause stays, and the Resolver tries again | The owner's lands; the Resolver's fails `Stopped` and changes nothing, then lands once the stop is lifted | `deadlines::the_owner_extends_settle_by_during_a_pause_and_a_stop`, `deadlines::the_resolver_extends_settle_by_during_a_pause_but_not_a_stop` |
 
+### Archival
+
+| ID | Steps | Expect | Test |
+|---|---|---|---|
+| K1 | A pool is funded, then the ledger passes its entry's TTL while the instance stays live; a backer funds a pool still live twice, then the archived one | The fund lands and restores the entry, which is live again for the longest TTL; it reads one entry more from disk than the same call on the live pool and writes as many | `archival::an_archived_pool_is_restored_by_the_call_that_reads_it` |
+| K2 | An award not paid, and an award holding a payment for a G with no trustline, each archived past its TTL; the owner releases the first; the payee adds a trustline and a stranger claims the second | Both land and restore the award, and each payee is paid in full | `archival::an_archived_award_is_restored_and_released`, `archival::an_archived_award_holding_a_payment_is_restored_and_claimed` |
+| K3 | A C payee, and the C under a W, whose instances are archived; awards paid at once to a C deployed since, then to each | Each is paid, not refused: the refused list's `exists()` restores the instance, and each call reads one entry more from disk and writes one more than the one to the live C (spec Q8) | `archival::a_contract_payee_whose_instance_is_archived_is_restored_and_paid` |
+
 ### Configuration, pause and stop
 
 | ID | Steps | Expect | Test |
@@ -235,7 +243,7 @@ The capture holds only the contract data of the events and profile contracts, so
 - Account entries for the admin, the fee account, the issuer and each payee of the drain, with USDC trustlines. The Resolver and the fee authority are test accounts.
 - The profile contract's code is not loaded, so 1.8.0's best-effort profile calls in `claim_prize` fail and the payout still goes, as on chain once the profile is paused.
 
-Gaps: the capture predates the events created since (15 on mainnet on 29 Nov against 8 here), and it sets every TTL to the largest `u32`, so archival and restores (spec 12.4 item 5, Q8) are not replayed.
+Gaps: the capture predates the events created since (15 on mainnet on 29 Nov against 8 here), and it sets every TTL to the largest `u32`, so archival and restores (spec 12.4 item 5, Q8) are not replayed. K1 to K3 cover them in the unit tests, on the SDK 30 host, which restores an archived entry as the network does.
 
 R13 to R15 don't load the capture. Each deploys an earlier pool v1 release fresh with the fixtures' roles, as the testnet pool was deployed, and the script checks those Wasm files against the manifest the same way: their hash and their `version` meta. `fixtures/pool-3.1.0.wasm` was built at boundless-pool `a741e8b` with `stellar contract build --locked` and rebuilt from `8f45db6` (no contract change since) to the same hash. `fixtures/pool-3.2.0.wasm` was built at `b402f70` the same way and rebuilt from `3088c2d` (no contract change since) to the same hash. `fixtures/pool-3.2.1.wasm` was built at `a31ea0d` the same way and rebuilt from `7a65f40` (no contract change since) to the same hash, `1bc97ec7...`.
 
