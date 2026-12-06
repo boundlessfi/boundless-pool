@@ -1,0 +1,1059 @@
+# boundless-pool v1 specification
+
+Version 3.3.0. Running on Stellar testnet; not yet on mainnet. Not audited.
+
+This is the document a contract engineer builds pool v1 from and an auditor reviews it against. Section 15 lists the choices where the design had more than one reasonable answer, so reviewers can challenge them, and section 14 the questions this version decided or leaves open. The scenario suite, the address matrix, the upgrade replay cases and the property tests are in `TEST-PLAN.md` beside this file.
+
+## Contents
+
+1. Scope and non-goals
+2. Versioning and build
+3. Conventions
+4. Roles and authorization
+5. Storage
+6. Address rules
+7. Fees and rounding
+8. Entrypoints
+9. The payout procedure
+10. Events
+11. Invariants
+12. The in-place upgrade
+13. Error enum
+14. Questions and decisions
+15. Design decisions
+16. Appendix: 1.8.0 key names and event topics
+
+## 1. Scope and non-goals
+
+Pool v1 is an escrow contract with one primitive: a Pool holds one token, takes Contributions, and pays Awards. The platform decides what a program looks like (places, milestones, judging); the contract enforces who can move the money and when.
+
+It serves:
+
+- prize pools for hackathons, bounties and testing quests, paid at award, with partner top-ups;
+- grants, with awards over time, releases by amount, scheduled releases, payment requests and disputes;
+- crowdfunding, with a goal, a funding date, Resolver-approved releases and pro-rata refunds;
+- settlement of stalled pools by a Resolver, after a public notice, under rules agreed at create;
+- a long stop that lets anyone wind a pool down a year or more after its settlement date, as the pool set at create.
+
+It ships as an upgrade of the deployed events contract at `CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ` (mainnet), after 1.8.0 there has been drained (section 12).
+
+Non-goals:
+
+- No program shape on chain: no pillar, no release kind, no winner positions, no milestone list, no submission, judging or application dates.
+- No reputation and no calls to the profile contract. The only cross-contract calls are to registered tokens.
+- No manager handoff and no validator propose and accept.
+- No 1.8.0 code: no migration entrypoints, no `OpSeen`, no temporary storage, and no reading of 1.8.0's events or contributors.
+- No rosters, index lists or global counters. The contract never enumerates; the off-chain indexer does.
+- No oracle and no price reads. Pools move fixed token amounts.
+- No allowlist of payee Wasm hashes, so any standard smart account can be paid.
+- No second init path in production. The canonical address is reached by upgrading the events contract and set up by `init_from_events_v1`. The constructor exists only for fresh deploys (tests and any new address) and runs the same internal init (section 12.3).
+
+## 2. Versioning and build
+
+- Its own repository and Cargo workspace, `boundless-pool`, with one crate, `contracts/pool`, package version `3.3.0`. `version()` and the `version` meta both read the package version at compile time.
+- `soroban-sdk = "=30.0.0"`, pinned once as the workspace dependency; no other SDK version is in the workspace. Build with `stellar contract build` from stellar CLI 30 or later: SDK 30 refuses to build Wasm with an older CLI.
+- Release profile as the workspace: `overflow-checks = true`, plus checked arithmetic that returns `InvalidAmount` where an overflow is reachable from arguments.
+- Contract meta per SEP-46: `version` 3.3.0, `description` and `license` from the package, `source_repo` `github:boundlessfi/boundless-pool` and `home_domain` `boundlessfi.xyz`, as SEP-55 reads them; SEP-58's `bldopt` `--locked`; and the `rsver`, `rssdkver` and `cliver` that the toolchain adds.
+- The Wasm is reproducible. `scripts/reproducible-build.sh [commit]` archives the commit with `git archive --format=tar --prefix=boundless-pool/`, builds it at `/source` in a Linux image built from `rust:1.93.0-slim-bookworm` pinned to its linux/amd64 image `sha256:5c5066e3f3bdd22a5cec7ba22ef0ee6e0bf6eaf63b65b63c9bf25f6f69a5e26a` with stellar CLI 30.0.1 (`cargo install --locked`) and `RUSTUP_TOOLCHAIN=1.93.0`, and prints the sha256 of the archive (SEP-58's `source_sha256`) and of the Wasm. The image follows SEP-58: entrypoint `stellar`, workdir `/source`. `bldimg`, which must name a registry image by its single-architecture digest, is recorded once the image is pushed; `source_sha256` and `source_uri` can't sit in the Wasm they describe, so a release publishes them beside it. Every host builds that same linux/amd64 image (an arm64 host emulates it), so `bldimg` names one single-architecture image; `BUILD_PLATFORM=linux/arm64` builds from the arm64 image `sha256:9a94ba32757132618f161731e0b93b8bbd5a34c10f256a1d883ca50ff4f422f2` only to cross-check the Wasm. `.github/workflows/release.yml` is the SEP-55 workflow: on a `v*.*.*` tag that matches the package version it runs the script on amd64 and arm64, checks the Wasm's `source_repo` and `version`, attests the amd64 Wasm as built (no `--meta`, no optimize) and publishes it with the source archive and both hashes. It runs once the repository has a remote. Still to prove: the same hash from the image on two machines, on amd64 and arm64; the workflow reports both and warns when they differ.
+- Versions only rise at one address. 3.x releases keep the storage layout: keys are only added and no stored type changes, except fields added to stored structs, which sparse maps allow since Protocol 28 (CAP-86). 3.1.0 adds an entrypoint and an event and no key, so a 3.0.0 instance upgrades to it in place. 3.2.0 changes only what `withdraw` allows, with no new entrypoint, event, key or field, so a 3.1.0 instance upgrades to it in place (TEST-PLAN R13). 3.2.1 changes only when `withdraw` is refused, with no new entrypoint, event, key, field or error, so a 3.2.0 instance upgrades to it in place (TEST-PLAN R14). 3.3.0 changes only which fees `create_pool` takes, with no new entrypoint, event, key, field or error, so a 3.2.1 instance upgrades to it in place (TEST-PLAN R15). Anything else needs a guarded migrate entrypoint and a new replay.
+- A `testnet` feature sets `MIN_TIMELOCK` and `PRE_INIT_TIMELOCK` to 0, as the events contract does today. Mainnet builds never enable it, and the unit suite runs on the mainnet build only.
+- Two features exist for tests and are never in a release build: `testutils` exposes the fixtures and the property test to the upgrade replay, and `upgrade-test` builds the test V2 of TEST-PLAN U6, which adds a stored struct field, a key, and a tighter `settle_grace` bound.
+- OpenZeppelin's audited upgradeable and pausable modules have no release on SDK 30, so the contract follows their pattern (Q16). No inherent function may share a name with a trait function (GHSA-4chv).
+
+## 3. Conventions
+
+### Time
+
+All business times are `u64` UNIX seconds from `env.ledger().timestamp()`. Ledger timestamps are whole seconds, and since Protocol 30 consecutive ledgers can share one (CAP-88), so no check assumes a unique or strictly rising timestamp. "Before T" means `now < T`. "From T" means `now >= T`. A day is 86,400 seconds. The contract never converts days to ledgers; the only ledger counts it uses are TTLs (section 5.4).
+
+### Amounts
+
+Amounts are `i128` in the token's base units. Every argument named `amount` must be above 0. Money is never a float.
+
+### Ids
+
+Every id is a `BytesN<32>` chosen by the caller (in practice the platform API), scoped so that nobody else can take it:
+
+- A pool is stored under its key `pid = sha256(xdr(owner) || pool_id)`, where `xdr(owner)` is the XDR of the owner's `ScVal::Address` and `pool_id` is the 32 bytes the owner chose. A stranger who copies a `create_pool` call can only create a pool under their own address, which has a different key. `pool_key(owner, pool_id)` returns it.
+- Awards are scoped by pool, contributions by pool and funder, release entries by pool and award, settlements by pool.
+
+Idempotency comes from state: a repeated create returns `AlreadyExists`, and a repeated release fails `expected_released`.
+
+### Constants
+
+| Name | Value |
+|---|---|
+| `MAX_BATCH` | 18 items, for `award`, `refund` and settlement actions (Q2) |
+| `MAX_DUE_ITEMS` | 20 items in an award's due schedule |
+| `MAX_FEE_BPS` | 1,000 (10%) |
+| `MAX_REVIEW` | 30 days, the bound on a pool's `review_secs` |
+| `STOP_MAX` | 72 hours |
+| `STOP_RENEWAL_SLACK` | 24 hours after the pending upgrade's `executable_at` |
+| `MIN_TIMELOCK` | 7 days (0 under `testnet`) |
+| `MAX_TIMELOCK` | 30 days |
+| `PRE_INIT_TIMELOCK` | 1 day (0 under `testnet`) |
+| `UPGRADE_APPLY_WINDOW` | 30 days after `executable_at` |
+| `ADMIN_PENDING_WINDOW` | 7 days |
+| `FEE_GRANT_MAX` | 30 days |
+
+`STOP_INCIDENT_MAX` is gone (Q6): a renewal is bounded by the pending proposal instead (section 8.6).
+
+### Pool windows
+
+Each pool stores its own windows, `PoolWindows` (section 5.2), passed to `create_pool` and never changed afterwards (decided, Q5). Each must lie within compiled bounds; a later version can change the bounds for new pools only. The bound on the side that protects the other party equals the default, so no pool is weaker than the published rule.
+
+| Window | Meaning | Min | Default | Max |
+|---|---|---|---|---|
+| `settle_grace` | from `settle_by` until the `Overdue` ground can hold | 14 days | 14 days | 90 days |
+| `settlement_notice` | from a settlement's proposal until it can execute | 7 days | 7 days | 30 days |
+| `goal_extension_max` | the Resolver's one extension of `goal_by` | 0 | 30 days | 30 days |
+| `owner_settle_extension_max` | the owner's extensions past `settle_by_original`, in total | 0 | 90 days | 90 days |
+| `long_stop` | from `settle_by` until anyone can wind the pool down | 365 days | 365 days | 730 days |
+
+`review_secs` stays its own pool field, from 0 (no payment requests) to `MAX_REVIEW`.
+
+### Derived values
+
+For a pool `p`:
+
+- `long_stop(p) = p.settle_by + p.windows.long_stop`
+- `unallocated(p) = p.owner_funded + p.backer_funded - p.withdrawn - p.allocated`
+- `withdrawable(p) = max(0, unallocated(p) - p.backer_funded)`, which is `p.owner_funded - p.withdrawn - p.allocated` when that is positive: awards count against the owner's money first
+- `goal_met(p) = p.backer_funded >= p.goal` (goal pools only)
+- `goal_missed(p)`: a goal pool, `now >= p.goal_by` and not `goal_met(p)`
+- `overdue(p)`: `now >= p.settle_by + p.windows.settle_grace`, and `unallocated(p) > 0` or `p.allocated > p.released`
+
+Sums of times, such as `long_stop` and the extension caps, saturate at the largest `u64`: the Resolver may set any `settle_by`, and a deadline must always compute.
+
+For an award `a`:
+
+- `releasable(a) = a.amount - a.released - a.scheduled`
+- `due_now(a)`: the sum of the items of `a.due` with `due_at <= now`, or `a.amount` when `a.due` is empty
+- `requestable(a) = max(0, due_now(a) - a.released - a.scheduled)`, which is at most `releasable(a)` (Q4)
+
+## 4. Roles and authorization
+
+| Role | Stored in | Set by | Can do |
+|---|---|---|---|
+| Admin | `Admin` (shared with 1.8.0) | two-step change | configuration, tokens, pause, stop, upgrades. Never moves pool money, edits an award or changes a live pool's fee |
+| Fee authority | `FeeAuthority` | admin | `grant_fee`, the only way to a fee below the default |
+| Resolver | `Resolver` | admin | `extend_goal_by`; `extend_settle_by` beyond the owner's cap; `approve_release` in cosign pools; propose, execute and withdraw settlements; decline an owner's settlement request. Never made a payee, and never pays itself (invariant 14) |
+| Fee account | `PoolFeeAccount` | admin | receives fees; no powers |
+| Owner | `Pool.owner` | `create_pool` | funds, awards, releases, schedules, reduces, disputes, withdraws and cancels where the rules allow |
+| Manager | `Pool.manager` | owner | `award`, `raise`, `release` and `schedule`, only on awards a manager created, and only up to `manager_allowance` |
+| Funder | `Contribution` key | `fund` | `withdraw_contribution` after a goal extension |
+| Recipient | `Award.recipient` | owner, manager or settlement | `request_payment` |
+| Anyone | | | `execute`, `expire`, `claim`, `refund`, `claim_residual`, `sweep_fees`, `cancel` on a missed goal or from the long stop, and voiding stuck entries from the long stop |
+
+Rules:
+
+1. Every entrypoint requires at most one authorization. Smart-account wallets send a single contract call that one of the wallet's signers approves, so no entrypoint may need two authorizers in one call. Where two parties must agree (a cosigned release), it takes two calls.
+2. Authorization is `require_auth()` on an `Address`, which binds the full arguments. `require_auth_for_args` is never used.
+3. A call made by a role other than the pool owner or a funder takes that role's address as its first argument (`admin`, `resolver`, `fee_authority`, or `by` where the owner or the manager may call). The contract checks it equals the stored role, then calls `require_auth` on it. This follows CAP-71-02's advice for signers that can rotate.
+4. The transaction source is never treated as an authorizer. A C-address can't be a source, so a separate fee payer always submits.
+5. For a C-address authorizer the host runs its `__check_auth` with the pool's call and, in `fund`, the nested token transfer, under one approval.
+6. The Resolver's address must differ from the admin's.
+
+## 5. Storage
+
+### 5.1 Keys
+
+One enum, `PoolKey`. A variant encodes as `Vec[Symbol(name), args…]`, so its name is what can collide with 1.8.0's keys (section 5.3).
+
+| Key | Tier | Value |
+|---|---|---|
+| `Config` | instance | `ConfigV1 { version: u32, initialized_at: u64 }`, where `version` is the storage layout, 1; absent until init |
+| `Admin` | instance | `Address`; shared with 1.8.0, same name and type |
+| `AdminPending` | instance | `AdminProposal { admin: Address, expires_at: u64 }` |
+| `PoolFeeAccount` | instance | `Address` |
+| `DefaultFeeBps` | instance | `u32`, at most 1,000 |
+| `FeeAuthority` | instance | `Address` |
+| `Resolver` | instance | `Address` |
+| `EntriesPaused` | instance | `bool` |
+| `StoppedUntil` | instance | `u64`; the stop holds while `now < StoppedUntil`; absent reads as 0 |
+| `StopIncident` | instance | `StopIncident { started_at: u64, renewed: bool }` |
+| `TimelockSecs` | instance | `u64`, at least `MIN_TIMELOCK` |
+| `TimelockPending` | instance | `TimelockChange { secs: u64, effective_at: u64 }` |
+| `UpgradeProposal` | instance | `UpgradeProposal { wasm_hash: BytesN<32>, version: String, proposed_at: u64, executable_at: u64, expires_at: u64, stop_renewed: bool }`; `stop_renewed` records that this proposal has carried a stop renewal (Q6) |
+| `UpgradesRenounced` | instance | `bool`; written only by `renounce_upgrades` |
+| `Token(Address)` | instance | `TokenInfo { issuer: Option<Address> }`; `None` only for the native asset |
+| `FeeOwed(Address)` | persistent | `i128`, fees the fee account could not take, per token |
+| `FeeGrant(BytesN<32>)` | persistent | `FeeGrant { fee_bps: u32, expires_at: u64 }`, keyed by `pid` |
+| `Pool(BytesN<32>)` | persistent | `Pool`, keyed by `pid` |
+| `Award(BytesN<32>, BytesN<32>)` | persistent | `Award`, keyed by `(pid, award)` |
+| `Contribution(BytesN<32>, Address, BytesN<32>)` | persistent | `Contribution`, keyed by `(pid, from, contribution)` |
+| `Scheduled(BytesN<32>, BytesN<32>, BytesN<32>)` | persistent | `ReleaseEntry`, keyed by `(pid, award, release)` |
+| `Settlement(BytesN<32>, BytesN<32>)` | persistent | `Settlement`, keyed by `(pid, settlement)` |
+
+There is one more key pool v1 touches but does not own: 1.8.0's instance key `Version`, which `init_from_events_v1` checks for presence with `has()` and never decodes or writes. It is declared in a separate `LegacyKey` enum that the disjointness test allows by name.
+
+Pool v1 never removes `Pool`, `Award`, `Contribution`, `Scheduled` or `Settlement` entries. `AdminPending`, `TimelockPending`, `UpgradeProposal` and `FeeGrant` are removed when used or replaced.
+
+### 5.2 Stored types
+
+```rust
+pub enum FeeMode { OnTop, FromRelease }
+pub enum PoolStatus { Open, Cancelled }
+
+pub struct PoolWindows {
+    pub settle_grace: u64,
+    pub settlement_notice: u64,
+    pub goal_extension_max: u64,
+    pub owner_settle_extension_max: u64,
+    pub long_stop: u64,
+}
+
+pub struct Pool {
+    pub owner: Address,
+    pub pool_id: BytesN<32>,
+    pub token: Address,
+    pub token_issuer: Option<Address>,   // copied from Token(token) at create
+    pub fee_bps: u32,
+    pub fee_mode: FeeMode,
+    pub goal: Option<i128>,
+    pub goal_by: Option<u64>,
+    pub goal_extended: bool,
+    pub settle_by: u64,
+    pub settle_by_original: u64,
+    pub windows: PoolWindows,            // fixed at create (Q5)
+    pub locked: bool,
+    pub review_secs: u64,
+    pub cosign: bool,                    // true exactly when goal is set
+    pub manager: Option<Address>,
+    pub manager_allowance: i128,
+    pub manager_allocated: i128,         // only rises
+    pub owner_funded: i128,
+    pub backer_funded: i128,             // falls only by withdraw_contribution
+    pub allocated: i128,                 // sum of award amounts
+    pub released: i128,                  // gross paid or held, fees included
+    pub withdrawn: i128,
+    pub refundable: i128,                // fixed at cancel
+    pub residual_held: i128,
+    pub settlement_requested: bool,
+    pub pending_settlement: Option<BytesN<32>>,
+    pub status: PoolStatus,
+}
+
+pub struct DueItem {
+    pub amount: i128,
+    pub due_at: u64,
+}
+
+pub struct Award {
+    pub recipient: MuxedAddress,         // G, M, C or W
+    pub amount: i128,
+    pub released: i128,
+    pub scheduled: i128,
+    pub held: i128,                      // net amounts the recipient could not take
+    pub due: Vec<DueItem>,               // empty: all due at once (Q4)
+    pub expires_at: Option<u64>,
+    pub open_request: Option<BytesN<32>>,
+    pub by_manager: bool,
+}
+
+pub struct Contribution {
+    pub amount: i128,                    // credited, net of an on-top fee
+    pub refunded: Option<i128>,          // None while open
+}
+
+pub enum EntryKind { Scheduled, Requested, AwaitingApproval }
+pub enum EntryState { Pending, Disputed, Executed, Cancelled, Voided }
+
+pub struct ReleaseEntry {
+    pub amount: i128,
+    pub not_before: u64,
+    pub kind: EntryKind,
+    pub state: EntryState,
+}
+
+pub enum Ground { Overdue, Disputed(BytesN<32>, BytesN<32>), OwnerRequest }
+pub enum SettlementState { Proposed, Executed, Withdrawn }
+
+pub struct Settlement {
+    pub ground: Ground,
+    pub actions_hash: BytesN<32>,
+    pub proposed_at: u64,
+    pub executable_at: u64,
+    pub state: SettlementState,
+}
+```
+
+`MuxedAddress` is stored as a value and never used in a key. Argument types:
+
+```rust
+pub struct AwardItem { pub award: BytesN<32>, pub recipient: MuxedAddress, pub amount: i128, pub pay_now: bool, pub expires_at: Option<u64>, pub due: Vec<DueItem> }
+pub struct RefundItem { pub from: Address, pub contribution: BytesN<32> }
+
+pub struct PoolTerms {                       // the pool fields the owner chooses at create
+    pub token: Address,
+    pub fee_bps: u32,
+    pub fee_mode: FeeMode,
+    pub goal: Option<i128>,
+    pub goal_by: Option<u64>,
+    pub settle_by: u64,
+    pub windows: PoolWindows,
+    pub locked: bool,
+    pub review_secs: u64,
+    pub manager: Option<Address>,
+    pub manager_allowance: i128,
+}
+
+pub enum SettlementAction {
+    Award(BytesN<32>, MuxedAddress, i128),   // award id, recipient, amount
+    PayRequest(BytesN<32>, BytesN<32>),      // award, release
+    Drop(BytesN<32>, BytesN<32>),            // award, release
+    Reduce(BytesN<32>, i128),                // award, amount
+    Cancel,
+}
+
+pub struct PoolConfig {
+    pub admin: Address,
+    pub fee_account: Address,
+    pub default_fee_bps: u32,
+    pub fee_authority: Address,
+    pub resolver: Address,
+    pub timelock_secs: u64,
+    pub tokens: Vec<TokenRegistration>,      // { token: Address, issuer: Option<Address> }
+}
+```
+
+Read types:
+
+```rust
+pub struct ConfigView {
+    pub config: ConfigV1,
+    pub admin: Address,
+    pub fee_account: Address,
+    pub default_fee_bps: u32,
+    pub fee_authority: Address,
+    pub resolver: Address,
+    pub entries_paused: bool,
+    pub upgrades_renounced: bool,
+}
+
+pub struct StopState { pub until: u64, pub started_at: u64, pub renewed: bool }
+```
+
+Event type: `pub enum CancelReason { Owner, GoalMissed, LongStop, Settlement }`.
+
+No stored or returned struct has a field that is an `Option` of another contract type: SDK 30's test utilities can't convert one. That is why the pending admin and a pending timelock change have reads of their own (section 8.8).
+
+### 5.3 Disjointness from 1.8.0
+
+The upgrade keeps every 1.8.0 entry in place. Two keys with the same variant name and different value types make the host abort on decode, and a key 1.8.0 reads that pool v1 wrote would break a rollback. So:
+
+- No `PoolKey` variant name equals a 1.8.0 or 2.1.0 `DataKey` name, except `Admin`, which has the same tier (instance) and type (`Address`) in both. A rotation of the admin therefore survives a rollback.
+- Pool v1 reads no 1.8.0 key except `Admin` and the presence of `Version`, and writes none except `Admin`.
+- No pool v1 event topic equals any of 1.8.0's 34 topics.
+- A CI test holds the lists in section 16 and fails on any reuse.
+
+1.8.0's other entries stay as inert data: `Paused` (true after the drain), `SupportedToken(..)`, `FeeAccount`, `FeeBps`, `Version` ("3.3.0", written by 1.8.0's own apply), the event records and the rest.
+
+### 5.4 TTL
+
+- Every entrypoint that passes its checks extends the instance, which also extends the code, to `env.storage().max_ttl()` when the remaining TTL is below the maximum less about one day. The maximum is about 180 days.
+- Every persistent entry an entrypoint writes is extended the same way. Reads extend nothing.
+- There is no temporary storage.
+- Since Protocol 23, an archived entry is restored automatically when a transaction's footprint lists it, so `has()` and `get()` checks, and so id uniqueness, keep working on archived entries. Archival never deletes.
+- The off-chain keeper extends and restores, using ledger counts it derives from observed close times: every Open pool and its live entries until its long stop; awards with `held > 0` with no end; open backer contributions of Cancelled pools until refunded (an owner's contributions stay open for good and need no extension); Pending release entries and Proposed settlements until they end.
+
+## 6. Address rules
+
+Destinations are `MuxedAddress`: G, M, C and W (W is a muxed contract address, new in Protocol 30, CAP-84). Authorizers are `Address`: G and C. L and B strkeys can't reach a contract, and P, T, X and S are signer and key types, not addresses. `recipient.address()` is the base address and `recipient.id()` the muxed id; from SDK 30 an id may sit over a C, so nothing infers "account" from it.
+
+| Argument | Type | Accepts | Contract check |
+|---|---|---|---|
+| `owner` | Address | G, C | exists; not the contract, a SAC, or the pool token's issuer |
+| `from` (fund); refunds go back here | Address | G, C | not the contract |
+| `recipient` (award, settlement award) | MuxedAddress | G, M, C, W | the refused list below, against `recipient.address()` |
+| `manager` | Option of Address | G, C | exists; not the owner; not the contract |
+| admin, Resolver, fee authority | Address | G, C | exists when set; the Resolver differs from the admin |
+| fee account | Address | G, C | exists; not the contract or a SAC; not the issuer of a token registered at init or by `add_token` |
+| `token` | Address | C | a Stellar Asset Contract (`executable()` is `StellarAsset`), at registration |
+
+The contract keeps no token list, so `set_fee_account` can't check the new account against the issuers of tokens already registered; the platform does. A miss burns fees, never pool money.
+
+Refused payees. At `award`, `raise` and a settlement `Award` action, a payout target is refused (`RefusedPayee`) when its base `b`:
+
+1. is the contract itself. A SAC self-transfer changes no balance, so the books would say paid and the money would be orphaned;
+2. is any Stellar Asset Contract;
+3. is the pool token's issuer. The SAC burns the money and `try_transfer` still returns Ok, so nothing would be held;
+4. does not exist (`!b.exists()`), such as a never-created G or a C from another network;
+5. is one of the pool's role addresses: the fee account, the Resolver, the admin, the fee authority, or the pool's manager;
+6. is the pool owner, unless the pool is cosign. Elsewhere, paying yourself is a withdraw that dodges the lock or the backer rule;
+7. is a G under a muxed id (an M) and has no authorized trustline for the pool token (`try_authorized(b)` is not `Ok(Ok(true))`). Nobody can reach a shared account's owner to fix a held payment there.
+
+A settlement `Award` applies every rule except the pool's manager in rule 5. The owner can name any address its manager during the notice, so that rule would let it veto a payee the Resolver chose. The rule exists to stop a manager awarding itself, which a settlement can't do: only the Resolver picks its payees.
+
+What happens by payee, with the token's own results. The payout procedure asks the token's `authorized` about the base address before it tries a transfer (section 9):
+
+| Payee | `authorized` | Transfer | Pool v1 |
+|---|---|---|---|
+| G with an authorized trustline | true | credited | paid |
+| G with no trustline | trustline missing | not tried | held; the payee adds a trustline, then anyone calls `claim` |
+| G deauthorized, or in maintain-liabilities | false | not tried | held |
+| G with a limit too low | true | balance error | held |
+| C smart account with an authorized balance, or with none yet on an asset that doesn't require authorization | true | balance entry written; no payee code runs | paid |
+| C whose balance the issuer deauthorized | false | not tried | held |
+| M over a G | as the G | as the G, with the id in the token's event and ours | paid or held |
+| W over a C | as the C | as the C, with the id in the events | paid or held |
+
+`claim` pays the stored `MuxedAddress`, so an exchange's id survives a retry.
+
+`try_transfer` recovers the token's contract errors. Host errors (budget, footprint) abort the whole transaction, and so does a ledger entry frozen by validator vote (CAP-77): a single frozen recipient fails a whole batch, so callers read the frozen keys and leave such recipients out.
+
+Left to the platform, not the contract: confirming unknown C and W payees, warning on a G with no trustline, refusing text and hash memos (a contract call can't carry a memo, so an exchange's tag must be an M), and sanctions screening of the base address.
+
+## 7. Fees and rounding
+
+- `fee_bps` is copied into the pool at create and never changes. It is at least `DefaultFeeBps` and at most `MAX_FEE_BPS` (1,000), which the owner agrees to by signing `create_pool`, or the value of a live fee grant for that `pid`, which must be below the default. `DefaultFeeBps` is at most 1,000. A program that charges more than the default, such as crowdfunding, asks its own rate at create; a live pool keeps its rate whatever the default does later.
+- `OnTop`: at `fund` the funder pays `amount + fee`, with `fee = floor(amount * fee_bps / 10,000)`. The pool is credited `amount`. The fee is never refunded, by `withdraw_contribution` or by `refund`.
+- `FromRelease`: each payout of an award takes `fee = floor(gross * fee_bps / 10,000)`, and the recipient gets `gross - fee`. The goal is checked on the gross amounts credited.
+- No fee on `withdraw`, the owner residual, refunds or `claim` (a held amount is already net).
+- The fee goes to the fee account with `try_transfer`. If that fails, the fee is added to `FeeOwed(token)` and anyone can later call `sweep_fees(token)`. A user's call never fails because of the fee account.
+- Rounding is floor everywhere. The recipient keeps the rounding on fees. Pro-rata refunds leave at most one base unit per contribution in the contract, which no entrypoint can move (surplus).
+- A fee that rounds to 0 makes no transfer.
+
+## 8. Entrypoints
+
+`env` is omitted from signatures. `pid` is a pool key (section 3).
+
+### 8.1 Common checks
+
+Each entrypoint lists the checks it runs, by these names, in this order, before its own:
+
+| Check | Fails with |
+|---|---|
+| init: `Config` exists | `NotInitialized` |
+| stop: `now >= StoppedUntil` | `Stopped` |
+| pause: `EntriesPaused` is false | `EntriesPaused` |
+| pool: `Pool(pid)` exists | `NotFound` |
+| open: the pool is Open | `WrongState` |
+| live: `now < long_stop(pool)` | `TooLate` |
+
+"No settlement pending" means `pool.pending_settlement` is None; it fails with `SettlementPending`. Batch length outside 1 to 20 fails with `BatchSize`.
+
+### 8.2 Pools and funding
+
+**`create_pool(owner, pool_id, terms: PoolTerms) -> BytesN<32>`**
+
+- Authorizer: `owner`.
+- Checks: init, stop, pause.
+- Preconditions, where `token` and the fields after it are those of `terms`: `Pool(pid)` is absent (`AlreadyExists`); `token` is registered (`TokenNotSupported`); `owner` passes section 6; `settle_by > now`; `goal` and `goal_by` are both set or both absent; with a goal: `goal > 0`, `now < goal_by < settle_by`, `locked` false, `review_secs` 0; `review_secs <= MAX_REVIEW`; every window within its bounds (section 3); with a manager: it passes section 6 and `manager_allowance >= 0`; without one, `manager_allowance` is 0; last, `fee_bps` follows section 7 (`FeeNotAllowed`), checked after the rest because it consumes a grant. Violations fail `InvalidArgument` unless named.
+- Effects: writes the pool from the terms with `cosign = goal.is_some()`, `settle_by_original = settle_by`, `token_issuer` from `Token(token)`, all totals 0, status Open. Consumes the fee grant if one was used. Returns `pid`.
+- Events: `pool_created`, carrying the terms as signed.
+
+The platform marks a pool live only when its `pool_created` event matches the intent it built.
+
+**`fund(pid, contribution, from, amount)`**
+
+- Authorizer: `from`.
+- Checks: init, stop, pause, pool, open, live.
+- Preconditions: `from` is not the contract; `amount > 0`; `Contribution(pid, from, contribution)` is absent; in a goal pool, `now < goal_by` (`TooLate`). Pools without a goal take funds at any time while Open.
+- Effects: writes the contribution; adds `amount` to `owner_funded` when `from` is the owner, else to `backer_funded`; transfers `amount + fee` from `from` to the contract (a failure fails the call, `TransferFailed`); then pays the fee out as in section 7.
+- Events: `funded`.
+
+**`extend_settle_by(by, pid, to)`**
+
+- Authorizer: `by`, which is the owner or the Resolver (`Unauthorized`). A `by` equal to the owner takes the owner's path and cap even when it is also the Resolver.
+- Checks: init, pool, open. Allowed during a pause and a stop.
+- Preconditions: `to > settle_by` (`InvalidArgument`); if `by` is the owner, `to <= settle_by_original + windows.owner_settle_extension_max` (`LimitExceeded`); the Resolver has no cap.
+- Effects: sets `settle_by`, which also moves the long stop.
+- Events: `settle_by_extended`.
+
+**`extend_goal_by(resolver, pid, to)`**
+
+- Authorizer: the Resolver.
+- Checks: init, stop, pool, open.
+- Preconditions: a goal pool (`WrongState`); `goal_extended` is false (`LimitExceeded`); `now < goal_by` (`TooLate`); not `goal_met` (`WrongState`); `goal_by < to < settle_by` (`InvalidArgument`); `to <= goal_by + windows.goal_extension_max` (`LimitExceeded`).
+- Effects: sets `goal_by = to` and `goal_extended = true`.
+- Events: `goal_extended`.
+
+**`withdraw_contribution(pid, from, contribution)`**
+
+- Authorizer: `from`.
+- Checks: init, stop, pool, open.
+- Preconditions: `from` is not the owner (`Unauthorized`); a goal pool with `goal_extended` (`WrongState`); `now < goal_by` (`TooLate`); not `goal_met` (`WrongState`); the contribution exists (`NotFound`) and is open (`WrongState`).
+- Effects: sets `refunded = Some(amount)`, subtracts `amount` from `backer_funded`, and transfers `amount` to `from`. The on-top fee is not returned. A failed transfer fails the call (`TransferFailed`); the funder's own call can be retried once the cause is fixed.
+- Events: `contribution_withdrawn`.
+
+**`set_manager(pid, manager: Option<Address>, allowance)`**
+
+- Authorizer: the owner.
+- Checks: init, pool, open. Allowed during a pause and a stop, so a manager can be removed in an incident.
+- Preconditions: a new manager passes section 6 (`InvalidArgument`); `allowance >= manager_allocated` (`InvalidArgument`), with or without a manager.
+- Effects: sets `manager` and `manager_allowance`. `manager_allocated` is kept; it counts every allocation a manager ever made in the pool. `by_manager` marks an award as a manager's, not as one manager's, so a new manager takes over the awards its predecessors made.
+- Events: `manager_set`.
+
+### 8.3 Awards and releases
+
+Due schedule (Q4): an award's `due` is fixed by the owner or manager at `award`, so a quiet owner can't block it later. It is empty (the whole amount is due at once) or holds at most `MAX_DUE_ITEMS` items, each with `amount > 0`, with `due_at` strictly rising, summing to the award amount. A `pay_now` item and a settlement `Award` have an empty schedule. Whenever an award's amount changes, the schedule changes at its end: `raise` adds to the last item; `reduce`, `expire` and a settlement `Reduce` take from the last items first and drop any that reach 0. An award brought to 0 is left with an empty schedule, so a later `raise` of it is due at once.
+
+Rules for `by`: where an entrypoint takes `by`, it is the owner or the pool's manager. The manager may act only on awards with `by_manager` true and only within its allowance. While a settlement is pending on the pool, `award` items must be `pay_now` (`SettlementPending`), and `raise` and `schedule` fail `SettlementPending`, so the notice period can't be used to put unpaid allocations in the settlement's way. The owner can still pay.
+
+**`award(by, pid, items: Vec<AwardItem>)`**
+
+- Authorizer: `by`.
+- Checks: init, stop, pause, pool, open, live; batch size.
+- Preconditions, per item: `Award(pid, award)` is absent, including earlier items of the same batch (`AlreadyExists`); `amount > 0` (`InvalidAmount`); the recipient passes the refused list (`RefusedPayee`); `expires_at`, if set, is after now and `pay_now` is false, in a cosign pool `pay_now` is false, and `due` follows the due schedule rules (each `InvalidArgument`); while a settlement is pending, `pay_now` is true. For the batch, once every item has passed: in a goal pool, `goal_met` (`GoalNotMet`); the sum fits `unallocated` (`InsufficientFunds`); by the manager, `manager_allocated + sum <= manager_allowance` (`AllowanceExceeded`).
+- Effects: nothing is written until the whole batch has passed. Adds the sum to `allocated` (and to `manager_allocated` by the manager). Per item: writes the award with `by_manager` set when `by` is the manager; with `pay_now`, runs the payout procedure (section 9) for the whole amount.
+- Events: one `awarded` per item, which is also the payout event when `pay_now`; for an item not paid now, `released`, `fee` and `paid` are 0.
+
+**`raise(by, pid, award, amount)`**
+
+- Authorizer: `by`.
+- Checks: init, stop, pause, pool, open, live; no settlement pending.
+- Preconditions: the award exists (`NotFound`); by the manager, its own award (`Unauthorized`); `amount > 0` (`InvalidAmount`); `amount <= unallocated` (`InsufficientFunds`); the recipient still passes the refused list (`RefusedPayee`); in a goal pool, `goal_met` (`GoalNotMet`); by the manager, within the allowance (`AllowanceExceeded`).
+- Effects: adds `amount` to the award, to the last item of its schedule if it has one, and to `allocated` (and `manager_allocated` by the manager).
+- Events: `raised`.
+
+**`reduce(pid, award, amount)`**
+
+- Authorizer: the owner.
+- Checks: init, stop, pool, open. Allowed during a pause.
+- Preconditions: the award exists (`NotFound`); `amount > 0` (`InvalidAmount`); `amount <= releasable(award)` (`InsufficientFunds`).
+- Effects: subtracts `amount` from the award, from the end of its schedule, and from `allocated`. The money is unallocated again; `manager_allocated` is kept.
+- Events: `reduced`.
+
+**`release(by, pid, award, release, amount, expected_released)`**
+
+- Authorizer: `by`.
+- Checks: init, stop, pool, open. Allowed during a pause: it is an exit.
+- Preconditions: the award exists (`NotFound`); by the manager, its own award (`Unauthorized`); `award.released == expected_released` (`StaleState`); `amount > 0` (`InvalidAmount`); `amount <= releasable(award)` (`InsufficientFunds`).
+- Effects, not cosign: runs the payout procedure for `amount`. No entry is written; `release` names the payout in the event.
+- Effects, cosign: `Scheduled(pid, award, release)` must be absent (`AlreadyExists`); writes it as `AwaitingApproval`, Pending, `not_before = now`, and adds `amount` to `award.scheduled`.
+- Events: `released` (not cosign) or `release_requested` (cosign).
+
+**`approve_release(resolver, pid, award, release)`**
+
+- Authorizer: the Resolver.
+- Checks: init, stop, pool, open.
+- Preconditions: the entry exists (`NotFound`) and is `AwaitingApproval` and Pending (`WrongState`); the award's recipient (`recipient.address()`) is not the Resolver (`RefusedPayee`).
+- Effects: marks it Executed, subtracts its amount from `award.scheduled`, and runs the payout procedure for it.
+- Events: `released`.
+
+**`schedule(by, pid, award, release, amount, not_before)`**
+
+- Authorizer: `by`.
+- Checks: init, stop, pause, pool, open, live; no settlement pending.
+- Preconditions: not cosign (`WrongState`); the award exists (`NotFound`), by the manager its own (`Unauthorized`); `Scheduled(pid, award, release)` is absent (`AlreadyExists`); `amount > 0` (`InvalidAmount`); `amount <= releasable(award)` (`InsufficientFunds`); `now < not_before <= settle_by` (`InvalidArgument`). The upper bound keeps every scheduled release executable by anyone once settlement or the long stop needs the pool cleared.
+- Effects: writes the entry as `Scheduled`, Pending, and adds `amount` to `award.scheduled`.
+- Events: `scheduled`.
+
+**`cancel_scheduled(pid, award, release)`**
+
+- Authorizer: the owner, or nobody from the long stop (below).
+- Checks: init, pool, open. Allowed during a pause and a stop.
+- The entry exists (`NotFound`).
+- Owner path, for any entry the long-stop path does not void: the entry is Pending and of kind `Scheduled` or `AwaitingApproval` (`WrongState`). A recipient's request can't be cancelled by the owner, only disputed.
+- Long-stop path: from `long_stop(pool)`, anyone may void an entry that is `Disputed`, or Pending and `AwaitingApproval`.
+- Effects: state Cancelled (owner) or Voided (long stop); subtracts the amount from `award.scheduled`; clears `open_request` if it named this entry.
+- Events: `schedule_cancelled`.
+
+**`execute(pid, award, release)`**
+
+- Authorizer: none.
+- Checks: init, stop, pool, open.
+- Preconditions: the entry exists (`NotFound`); it is Pending, of kind `Scheduled` or `Requested` (`WrongState`); `now >= not_before` (`TooEarly`).
+- Effects: marks it Executed, subtracts its amount from `award.scheduled`, clears `open_request` for a request, and runs the payout procedure.
+- Events: `executed`.
+
+**`request_payment(pid, award, release, amount)`**
+
+- Authorizer: the award's recipient (`recipient.address()`).
+- Checks: init, stop, pool, open, live. Allowed during a pause: it is the recipient's way out.
+- Preconditions: `review_secs > 0` (`WrongState`); the award exists (`NotFound`); the recipient is not muxed, neither an M nor a W (`Unauthorized`, checked before the signature is asked for): only an exchange can sign for its own M, so requests are for G and C recipients; `award.open_request` is None (`WrongState`); `Scheduled(pid, award, release)` is absent (`AlreadyExists`); `amount > 0` (`InvalidAmount`); `amount <= requestable(award)` (`InsufficientFunds`). A pending settlement doesn't block a request: the notice is the recipient's chance to claim what is due.
+- Effects: writes the entry as `Requested`, Pending, `not_before = now + review_secs`; adds `amount` to `award.scheduled`; sets `open_request`.
+- Events: `payment_requested`.
+
+**`approve_request(pid, award, release)`**
+
+- Authorizer: the owner.
+- Checks: init, stop, pool, open.
+- Preconditions: the entry exists (`NotFound`) and is a `Requested` entry, Pending or Disputed (`WrongState`). The owner may pay a request early, or pay one it disputed.
+- Effects: as `execute`.
+- Events: `released`.
+
+**`dispute(pid, award, release)`**
+
+- Authorizer: the owner.
+- Checks: init, pool, open. Allowed during a pause and a stop, so a stop can't run a review window out.
+- Preconditions: the entry exists (`NotFound`) and is `Requested` and Pending (`WrongState`); `now < not_before` (`TooLate`).
+- Effects: state Disputed. From here only a settlement, the owner's `approve_request`, or the long stop moves it.
+- Events: `disputed`.
+
+**`expire(pid, award)`**
+
+- Authorizer: none.
+- Checks: init, stop, pool, open.
+- Preconditions: the award exists (`NotFound`); `now >= award.expires_at`, or `now >= long_stop(pool)` for any award (`TooEarly`); `releasable(award) > 0` (`WrongState`).
+- Effects: subtracts `releasable(award)` from the award, from the end of its schedule, and from `allocated`. Released, scheduled and held amounts are untouched.
+- Events: `expired`.
+
+**`claim(pid, award)`**
+
+- Authorizer: none.
+- Checks: init, stop, pool. Works on Cancelled pools too: held payments never expire.
+- Preconditions: the award exists (`NotFound`); `award.held > 0` (`WrongState`).
+- Effects: sets `held` to 0 and transfers it to the stored recipient. A failed transfer fails the call (`TransferFailed`) and changes nothing. `claim` doesn't ask `authorized` first: a refused transfer fails it in simulation as on chain, so it can't land short of resources.
+- Events: `claimed`.
+
+### 8.4 Withdrawals, cancel and refunds
+
+**`withdraw(pid, amount)`**
+
+- Authorizer: the owner.
+- Checks: init, stop, pool, open.
+- Preconditions: the pool is not locked (`WrongState`); no settlement pending (`SettlementPending`); `amount > 0` (`InvalidAmount`); `amount <= withdrawable(pool)` (`InsufficientFunds`).
+- Effects: adds `amount` to `withdrawn` and transfers it to the owner. A failed transfer fails the call (`TransferFailed`).
+- Events: `withdrawn`.
+
+`withdrawable` leaves `backer_funded` in the pool, so a cancel right after a withdrawal sets `refundable = backer_funded` and refunds every open backer contribution in full (invariant 24). `backer_funded` is already net of what `withdraw_contribution` paid back, and it is the amount `cancel` shares out. Accrued fees and held payouts are never part of `unallocated`: on-top fees are paid out at `fund` and never credited to the pool, `FromRelease` fees and held amounts are parts of `released`, so of `allocated`, and `FeeOwed` is kept per token outside every pool. Awards may still spend backer money later, as they always could; once they reach into it, `withdrawable` is 0. Up to 3.1.0, `withdraw` refused any pool with `backer_funded > 0`, so a `fund` of one unit from anyone blocked it until a cancel. Goal pools follow the same rule (section 15, item 34).
+
+From 3.2.1 `withdraw` waits for a pending settlement (invariant 25). A settlement is proposed against the money in the pool, and at execute its `Award` actions are capped at `unallocated`. Under 3.2.0, an owner who put in 1,000 beside a co-funder's 1,000 could withdraw its 1,000 during the notice of an `Overdue` settlement of `[Award(builder, 1,000), Cancel]`: the award then spent the co-funder's money, and the cancel refunded nothing. Now the owner's money stays until the Resolver executes or withdraws the settlement, so the award spends it first and the cancel refunds the co-funder in full. The owner can still pay awards at once during the notice (section 8.5). A requested settlement needs a locked pool, which `withdraw` refuses already, so only a pending one needs the check (section 15, item 35).
+
+**`cancel(pid)`**
+
+- Authorizer: none when `goal_missed(pool)` or `now >= long_stop(pool)`; otherwise the owner, and only on an unlocked pool (`Unauthorized` on a locked one). A settlement's `Cancel` action is the Resolver's path.
+- Checks: init, stop, pool, open.
+- Preconditions: `allocated == released` (`WrongState`). Unpaid awards are released, reduced or expired first.
+- Effects: let `R = unallocated(pool)`. Sets `refundable = min(R, backer_funded)` and status Cancelled, clears `pending_settlement`, and pays the residual `R - refundable` to the owner with `try_transfer`; if that fails, it goes to `residual_held`. Backers are covered before the owner gets anything.
+- Events: `cancelled`, with the reason (Owner, GoalMissed, LongStop, Settlement). A missed goal is reported as GoalMissed even from the long stop.
+
+**`refund(pid, items: Vec<RefundItem>)`**
+
+- Authorizer: none.
+- Checks: init, stop, pool; batch size.
+- Preconditions: the pool is Cancelled (`WrongState`); every contribution exists (`NotFound`).
+- Effects, per item: skipped if the contribution is closed or `from` is the owner. Otherwise `paid = floor(amount * refundable / backer_funded)`; sets `refunded = Some(paid)` and transfers `paid` to `from` with `try_transfer`. If that fails, the contribution is left open for a retry and no event is emitted for it. A `paid` of 0 closes the contribution with no transfer and still emits `refunded`. An item repeated in one batch is paid once.
+- Events: one `refunded` per paid item.
+
+**`claim_residual(pid)`**
+
+- Authorizer: none.
+- Checks: init, stop, pool.
+- Preconditions: `residual_held > 0` (`WrongState`).
+- Effects: sets it to 0 and transfers it to the owner; a failure fails the call (`TransferFailed`).
+- Events: `residual_claimed`.
+
+**`sweep_fees(token)`**
+
+- Authorizer: none.
+- Checks: init, stop.
+- Preconditions: `FeeOwed(token) > 0` (`WrongState`).
+- Effects: sets it to 0 and transfers it to the current fee account; a failure fails the call (`TransferFailed`).
+- Events: `fees_swept`.
+
+### 8.5 Settlement
+
+A settlement is the Resolver acting on a pool under rules the owner agreed to at create. It is proposed with a hash of its actions, published off chain with that hash, and executable after the pool's `settlement_notice` (7 days by default, never less). The owner keeps the power to pay during the notice, and execution skips or caps whatever the owner paid.
+
+Grounds, checked at propose and again at execute:
+
+| Ground | Holds when |
+|---|---|
+| `Overdue` | `overdue(pool)` |
+| `Disputed(award, release)` | that entry is `Requested` and Disputed |
+| `OwnerRequest` | the pool is locked and `settlement_requested` is true |
+
+Actions allowed by ground:
+
+| Action | Overdue or OwnerRequest | Disputed(a, r) |
+|---|---|---|
+| `Award(award, recipient, amount)` | yes | no |
+| `PayRequest(award, release)` | any Disputed request | only (a, r) |
+| `Drop(award, release)` | any Disputed or Pending `AwaitingApproval` entry | only (a, r) |
+| `Reduce(award, amount)` | any award | only award a |
+| `Cancel` | yes, as the last action | no |
+
+**`request_settlement(pid)`**
+
+- Authorizer: the owner.
+- Checks: init, pool, open. Allowed during a pause and a stop.
+- Preconditions: the pool is locked and `settlement_requested` is false (`WrongState`). An unlocked pool's owner can cancel without help.
+- Effects: sets `settlement_requested`. An executed settlement or the Resolver's `decline_settlement_request` clears it, and the owner may then ask again.
+- Events: `settlement_requested`.
+
+**`decline_settlement_request(resolver, pid)`**
+
+- Authorizer: the Resolver.
+- Checks: init, pool, open. Allowed during a pause and a stop.
+- Preconditions: `settlement_requested` is true (`WrongState`); no settlement pending (`SettlementPending`). A settlement pending on any ground is withdrawn first: one on `OwnerRequest` would lose its ground and hold the pool's `SettlementPending` refusals until withdrawn, and one on another ground clears the request when it executes.
+- Effects: clears `settlement_requested`, so the `OwnerRequest` ground no longer holds. Nothing else changes; the owner may ask again.
+- Events: `settlement_request_declined`.
+
+**`propose_settlement(resolver, pid, settlement, ground, actions_hash)`**
+
+- Authorizer: the Resolver.
+- Checks: init, stop, pause, pool, open; no settlement pending.
+- Preconditions: `Settlement(pid, settlement)` is absent (`AlreadyExists`); the ground holds (`SettlementNotAllowed`). Only the hash is checked here; the actions are checked at execute.
+- Effects: writes it as Proposed with `executable_at = now + windows.settlement_notice`; sets `pending_settlement`.
+- Events: `settlement_proposed`.
+
+**`execute_settlement(resolver, pid, settlement, actions: Vec<SettlementAction>)`**
+
+- Authorizer: the Resolver.
+- Checks: init, stop, pause, pool, open; batch size.
+- Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`); `now >= executable_at` (`TooEarly`); `sha256(xdr(actions)) == actions_hash`, where `xdr(actions)` is the XDR of the actions as an `ScVal::Vec` (`InvalidArgument`); the ground still holds (`SettlementNotAllowed`); every action is allowed for the ground and none follows a `Cancel` (`SettlementNotAllowed`); every `Award` and `Reduce` amount is above 0 (`InvalidAmount`). A settlement whose actions fail these checks can never execute; the Resolver withdraws it.
+- Effects, in order:
+  - `Award`: skipped if the award id exists. Otherwise the amount is capped at `unallocated`, and skipped if that is 0. In a goal pool, not `goal_met` fails the call (`GoalNotMet`). A refused recipient fails the call (`RefusedPayee`), except the manager (section 6). The award is written with an empty due schedule, no expiry and `by_manager` false, adds to `allocated` but not to `manager_allocated`, and is paid at once through the payout procedure, in a cosign pool too, where the Resolver is the cosigner.
+  - `PayRequest`: skipped unless the entry exists and is still Disputed. A recipient that is the Resolver fails the call (`RefusedPayee`). Otherwise it is paid as `execute` pays it, with a `released` event.
+  - `Drop`: skipped unless the entry is Disputed, or Pending and `AwaitingApproval`. Otherwise Voided, its amount leaves `award.scheduled`, and `open_request` is cleared if it named it.
+  - `Reduce`: skipped if the award doesn't exist; otherwise capped at `releasable(award)`, and skipped if that is 0.
+  - `Cancel`: as `cancel` with reason Settlement. If `allocated > released` at this point (a request still in its review window, say), the call fails (`WrongState`) and can be retried later; the settlement stays Proposed. A request opened during the notice, or disputed then, holds a `Cancel` back the same way, and the hashed actions can't name it. A `Reduce` always lands, so a Resolver facing new requests reduces every award in one settlement, which leaves nothing requestable, and cancels in the next once the requests already open are paid, dropped or executed.
+  - Then: state Executed, `pending_settlement` and `settlement_requested` cleared.
+- Events: each action's own event (`awarded`, `released`, `schedule_cancelled`, `reduced`, `cancelled`), then `settlement_executed` with the counts applied and skipped.
+
+Capping and skipping means an owner who pays one unit during each notice period can't block a settlement.
+
+**`withdraw_settlement(resolver, pid, settlement)`**
+
+- Authorizer: the Resolver.
+- Checks: init, pool. Allowed during a pause and a stop.
+- Preconditions: the settlement exists (`NotFound`) and is Proposed (`WrongState`).
+- Effects: state Withdrawn; clears `pending_settlement` if it names this settlement. A cancel clears `pending_settlement` but leaves the settlement Proposed, so the Resolver withdraws it on a Cancelled pool too.
+- Events: `settlement_withdrawn`.
+
+### 8.6 Configuration
+
+All of these need init, except as section 8.7 says, and all run during a pause and a stop. None touches pool money.
+
+**`init_from_events_v1(cfg: PoolConfig)`**. See section 12.3.
+
+A role argument that isn't the stored role fails `Unauthorized`; any other breach below fails `InvalidArgument` unless named.
+
+**`propose_admin(admin, new_admin)`** [admin]. `new_admin` exists and differs from the Resolver. Writes `AdminPending` with `expires_at = now + ADMIN_PENDING_WINDOW`, replacing any earlier one. Event `admin_proposed`.
+
+**`accept_admin(new_admin)`** [`new_admin`]. `AdminPending` names it (`Unauthorized`), `now < expires_at` (`TooLate`), and it still differs from the Resolver. Writes `Admin`, removes `AdminPending`. Event `admin_changed`.
+
+**`set_default_fee(admin, fee_bps)`** [admin]. `fee_bps <= MAX_FEE_BPS`. Affects pools created later only. Event `default_fee_set`.
+
+**`set_fee_account(admin, account)`** [admin]. Section 6 rules. Event `fee_account_set`.
+
+**`set_fee_authority(admin, authority)`** [admin]. Exists. Event `fee_authority_set`.
+
+**`grant_fee(fee_authority, owner, pool_id, fee_bps, expires_at)`** [fee authority]. `fee_bps < DefaultFeeBps`; `now < expires_at <= now + FEE_GRANT_MAX`; `Pool(pid)` absent (`AlreadyExists`). Writes `FeeGrant(pid)`, replacing any earlier one. `create_pool` by that owner with that id and that `fee_bps` consumes it. Event `fee_granted`.
+
+**`set_resolver(admin, resolver)`** [admin]. Exists; differs from the admin. Event `resolver_set`.
+
+**`add_token(admin, token, issuer: Option<Address>)`** [admin]. `token` is a SAC and not registered (`AlreadyExists`); `issuer` is None exactly when `token` is the native asset's SAC, whose address the contract derives from the network; the issuer is not the fee account. Event `token_added`.
+
+**`remove_token(admin, token)`** [admin]. Registered (`TokenNotSupported`). Removes `Token(token)`: new pools can't use it, and live pools keep the issuer they copied at create. Event `token_removed`.
+
+**`pause_entries(admin)`** and **`unpause(admin)`** [admin]. Each fails `WrongState` when entries are already in that state, and `unpause` fails after renounce (`UpgradeNotAllowed`). Events `entries_paused`, `entries_unpaused`.
+
+**`stop(admin, until)`** [admin]. Any breach fails `LimitExceeded`.
+
+- Not stopped (`now >= StoppedUntil`): a new incident. `now < until <= now + STOP_MAX`, and once any incident has existed, `now >= StoppedUntil + timelock in force` (Q7). Writes `StopIncident { started_at: now, renewed: false }`.
+- Stopped: a renewal (Q6). The incident is not yet renewed; an upgrade proposal is pending and has not carried a renewal (`stop_renewed` is false); `StoppedUntil < until <= proposal.executable_at + STOP_RENEWAL_SLACK`. Sets `renewed` on the incident and `stop_renewed` on the proposal. So a cancelled and re-proposed upgrade gives the incident no second renewal, and a proposal that carried one renewal can't carry another in a later incident.
+- Writes `StoppedUntil = until`. Event `stopped`.
+
+**`lift_stop(admin)`** [admin]. A stop holds (`WrongState`). Sets `StoppedUntil = now`, ending the incident. Event `stop_lifted`. `apply_upgrade` also ends it.
+
+**`set_timelock(admin, secs)`** [admin]. `MIN_TIMELOCK <= secs <= MAX_TIMELOCK`. The timelock in force at a time is the pending value from its `effective_at`, else `TimelockSecs`. Raising (to at least the one in force) writes `TimelockSecs = secs` at once and drops any pending lowering. Lowering writes `TimelockSecs` = the one in force and `TimelockPending { secs, effective_at: now + the one in force }`, replacing any earlier lowering. Event `timelock_set`, with `effective_at = now` for a raise.
+
+### 8.7 Upgrades
+
+These three work before init, on the stored `Admin` and `PRE_INIT_TIMELOCK`, and after it on `TimelockSecs`. They run during a pause and a stop.
+
+**`propose_upgrade(admin, wasm_hash, version)`** [admin]. Not renounced and no proposal pending (`UpgradeNotAllowed`; cancel first, a pending proposal is never overwritten); `version` is not empty (`InvalidArgument`). Writes `UpgradeProposal` with `executable_at = now + timelock in force`, `expires_at = executable_at + UPGRADE_APPLY_WINDOW` and `stop_renewed` false. Event `upgrade_proposed`.
+
+**`cancel_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`). Removes it. Event `upgrade_cancelled`.
+
+**`apply_upgrade(admin)`** [admin]. A proposal is pending (`UpgradeNotAllowed`); `executable_at <= now < expires_at` (`TooEarly`, `TooLate`). Removes the proposal, ends any stop, emits `upgrade_completed`, then calls `env.deployer().update_current_contract(ContractExecutable::Wasm(wasm_hash))`, which takes effect when the invocation ends. Only a Wasm hash is accepted, never an externally managed executable.
+
+**`renounce_upgrades(admin)`** [admin]. Entries are paused (`WrongState`); not renounced already and no proposal pending (`UpgradeNotAllowed`). Writes `UpgradesRenounced`; from then on `propose_upgrade` and `unpause` fail. Exits stay open. The platform verifies off chain that liabilities are zero before calling it (question Q12).
+
+### 8.8 Reads
+
+`version() -> String` (works before init); `config() -> ConfigView`; `admin_pending() -> Option<AdminProposal>`; `pool_key(owner, pool_id) -> BytesN<32>`; `get_pool(pid)`; `get_award(pid, award)`; `get_contribution(pid, from, contribution)`; `get_release(pid, award, release)`; `get_settlement(pid, settlement)`; `fee_owed(token)`, 0 when nothing is owed; `token_info(token) -> Option<TokenInfo>`; `stop_state() -> Option<StopState>` (None until the first stop); `upgrade_proposal() -> Option<UpgradeProposal>` (works before init); `timelock() -> u64`, the timelock in force; `timelock_pending() -> Option<TimelockChange>`, a lowering not yet in force. Reads return `Option` where an entry may be absent and extend no TTL; every read but the two marked fails `NotInitialized` before init.
+
+### 8.9 Pause and stop
+
+The pause blocks only new money in and new allocations. The stop blocks everything that moves money, exits included, for a bounded time; it exists for a bug in an exit path, which the pause can't stop.
+
+| Entrypoint | Pause | Stop |
+|---|---|---|
+| `create_pool`, `fund`, `award`, `raise`, `schedule` | blocked | blocked |
+| `propose_settlement`, `execute_settlement` | blocked | blocked |
+| `release`, `approve_release`, `approve_request`, `execute`, `request_payment`, `reduce`, `expire`, `claim` | open | blocked |
+| `withdraw`, `withdraw_contribution`, `cancel`, `refund`, `claim_residual`, `sweep_fees`, `extend_goal_by` | open | blocked |
+| `dispute`, `cancel_scheduled`, `set_manager`, `extend_settle_by`, `request_settlement`, `decline_settlement_request`, `withdraw_settlement` | open | open |
+| configuration and upgrade entrypoints, reads | open | open |
+
+A settlement is Boundless acting on a pool, not a user leaving it, so the pause and the stop both block its proposal and execution; the owner's ask, the Resolver's decline of it and the Resolver's withdrawal change no balance and stay open.
+
+For unlocked pools the upgrade timelock is an exit window. For locked and goal pools it is only a notice window, because their funders can't leave during it; the published policy says so.
+
+## 9. The payout procedure
+
+Every payout of an award goes through one procedure, `pay(pool, award, gross)`:
+
+1. `fee = floor(gross * fee_bps / 10,000)` in a `FromRelease` pool, else 0; `net = gross - fee`.
+2. Add `gross` to `award.released` and `pool.released`, and write both.
+3. If `fee > 0`, `try_transfer` it to the fee account; on failure add it to `FeeOwed(token)`.
+4. Ask the token whether the recipient's base address can hold it: `authorized(recipient.address())` must return `Ok(true)`, which is the check the token's own `transfer` makes before it credits a holder (an authorized trustline for a G; for a C an authorized balance, or none yet on an asset that doesn't require authorization). If it does, `try_transfer` `net` to `award.recipient` (the `MuxedAddress`).
+5. If the token said no, or the transfer failed, add `net` to `award.held`, write the award, and emit `payment_deferred` with that `net`. The payout event, emitted after it, then shows `paid = 0`. The fee is taken either way, so `claim` takes none.
+
+State is written before the transfers. The host forbids re-entry, and the only calls out are to the token.
+
+Step 4 asks before it transfers because a refused transfer can fail the transaction. The token debits the pool before it finds the recipient can't be credited; the host rolls that back, but the pool's balance entry stays in the footprint as written. Simulation leaves the bytes of an entry it rolled back out of the write bytes it declares, while the network charges every entry the footprint writes, so when no other transfer in the transaction writes the pool's balance, a transaction assembled from simulation fails on chain with `resource_limit_exceeded`. Under 3.0.0 an `award` of one place to a G with no trustline failed this way. `authorized` writes nothing, so a payee it refuses is held with no transfer and no such entry. A trustline limit too low is the one refusal it can't see: that payout is still held through the failed `try_transfer`, with the risk above (Q18). The question costs one call to the token per payout and emits no event.
+
+## 10. Events
+
+Every event is published by the pool contract. Its topics are a vector: the event's name as a `Symbol`, then the topics listed below, which are the `pid` for pool events and `fee_granted`, the token for `fees_swept`, and none for the other configuration events. No topic equals one of 1.8.0's (section 16).
+
+The data takes one of two formats, given per event:
+
+- map: an `ScMap` from each field's name, a `Symbol`, to its value. Every listed field is always present, and an `Option` that is None is written as `Void`; the two events with an `Option` field are declared non-sparse, since SDK 30 otherwise leaves a None field out. An event with no fields has an empty map.
+- vec: an `ScVec` of the values in the order listed, None written as `Void`. The payout events and `refunded` use it, since a batch carries up to 20 of them.
+
+Values are encoded as `#[contracttype]` encodes them: `PoolTerms` as a map of its fields; `CancelReason` and `Ground` as a vector of the variant's name and then its values, so `CancelReason::Owner` is `[Owner]` and `Ground::Disputed(award, release)` is `[Disputed, award, release]`.
+
+Each payout of an award emits exactly one payout event: `awarded` when paid at award, `released`, `executed`, or `claimed`. It carries `to`, the recipient's base address, and `to_muxed_id`, its muxed id or `Void`, like the SAC's own `transfer` event. In `awarded`, `released` is the award's amount when it was paid at award and 0 otherwise. In `awarded`, `released` and `executed`, `fee` is the fee taken (0 in an `OnTop` pool), `paid` is what the recipient received, and `released - fee - paid` is what was held; a held payout's event is preceded by `payment_deferred` with that amount. `claimed` pays a held amount and takes no fee.
+
+Within a call, the token's `transfer` events for a step come before the pool's event for it. `execute_settlement` emits each applied action's event in order, then `settlement_executed`, which also clears the pool's `settlement_requested` and `pending_settlement`; `cancelled` clears `pending_settlement` and leaves the settlement Proposed. Init emits `initialized`, then one `token_added` per token. `apply_upgrade` emits `upgrade_completed` before the new code takes over at the end of the call.
+
+The events don't repeat what the caller chose and the reads return: an award's due schedule, `expires_at` and `by_manager` come from `get_award`, and the pool's `manager_allocated` from `get_pool`.
+
+| Event | Topics | Format | Data | Emitted by |
+|---|---|---|---|---|
+| `pool_created` | `pid: BytesN<32>` | map | `owner: Address`, `pool_id: BytesN<32>`, `terms: PoolTerms` | `create_pool` |
+| `funded` | `pid: BytesN<32>` | map | `from: Address`, `contribution: BytesN<32>`, `amount: i128`, `fee: i128` | `fund` |
+| `awarded` | `pid: BytesN<32>` | vec | `award: BytesN<32>`, `to: Address`, `to_muxed_id: Option<u64>`, `amount: i128`, `released: i128`, `fee: i128`, `paid: i128` | `award`, settlement `Award` |
+| `raised` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `amount: i128` | `raise` |
+| `reduced` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `amount: i128` | `reduce`, settlement `Reduce` |
+| `release_requested` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `release: BytesN<32>`, `amount: i128` | `release` in a cosign pool |
+| `released` | `pid: BytesN<32>` | vec | `award: BytesN<32>`, `release: BytesN<32>`, `to: Address`, `to_muxed_id: Option<u64>`, `released: i128`, `fee: i128`, `paid: i128` | `release`, `approve_release`, `approve_request`, settlement `PayRequest` |
+| `payment_deferred` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `held: i128` | the payout procedure, when the recipient can't hold the token or the transfer fails |
+| `claimed` | `pid: BytesN<32>` | vec | `award: BytesN<32>`, `to: Address`, `to_muxed_id: Option<u64>`, `paid: i128` | `claim` |
+| `scheduled` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `release: BytesN<32>`, `amount: i128`, `not_before: u64` | `schedule` |
+| `executed` | `pid: BytesN<32>` | vec | `award: BytesN<32>`, `release: BytesN<32>`, `to: Address`, `to_muxed_id: Option<u64>`, `released: i128`, `fee: i128`, `paid: i128` | `execute` |
+| `schedule_cancelled` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `release: BytesN<32>`, `amount: i128`, `voided: bool` | `cancel_scheduled` (voided from the long stop), settlement `Drop` (voided) |
+| `expired` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `returned: i128` | `expire` |
+| `withdrawn` | `pid: BytesN<32>` | map | `amount: i128` | `withdraw` |
+| `cancelled` | `pid: BytesN<32>` | map | `reason: CancelReason`, `refundable: i128`, `residual: i128`, `residual_paid: i128` | `cancel`, settlement `Cancel`; `residual - residual_paid` is held |
+| `refunded` | `pid: BytesN<32>` | vec | `from: Address`, `contribution: BytesN<32>`, `paid: i128` | `refund`, once per contribution closed |
+| `residual_claimed` | `pid: BytesN<32>` | map | `paid: i128` | `claim_residual` |
+| `contribution_withdrawn` | `pid: BytesN<32>` | map | `from: Address`, `contribution: BytesN<32>`, `amount: i128` | `withdraw_contribution` |
+| `settle_by_extended` | `pid: BytesN<32>` | map | `settle_by: u64`, `by_resolver: bool` | `extend_settle_by` |
+| `goal_extended` | `pid: BytesN<32>` | map | `goal_by: u64` | `extend_goal_by` |
+| `payment_requested` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `release: BytesN<32>`, `amount: i128`, `not_before: u64` | `request_payment` |
+| `disputed` | `pid: BytesN<32>` | map | `award: BytesN<32>`, `release: BytesN<32>` | `dispute` |
+| `manager_set` | `pid: BytesN<32>` | map | `manager: Option<Address>`, `allowance: i128` | `set_manager`; `Void` removes the manager |
+| `settlement_requested` | `pid: BytesN<32>` | map | `owner: Address` | `request_settlement` |
+| `settlement_request_declined` | `pid: BytesN<32>` | map | none | `decline_settlement_request` |
+| `settlement_proposed` | `pid: BytesN<32>` | map | `settlement: BytesN<32>`, `ground: Ground`, `actions_hash: BytesN<32>`, `executable_at: u64` | `propose_settlement` |
+| `settlement_executed` | `pid: BytesN<32>` | map | `settlement: BytesN<32>`, `applied: u32`, `skipped: u32` | `execute_settlement` |
+| `settlement_withdrawn` | `pid: BytesN<32>` | map | `settlement: BytesN<32>` | `withdraw_settlement` |
+| `initialized` | none | map | `version: String`, `admin: Address`, `fee_account: Address`, `default_fee_bps: u32`, `fee_authority: Address`, `resolver: Address`, `timelock_secs: u64` | `init_from_events_v1`, the constructor |
+| `admin_proposed` | none | map | `admin: Address`, `expires_at: u64` | `propose_admin` |
+| `admin_changed` | none | map | `admin: Address` | `accept_admin` |
+| `default_fee_set` | none | map | `fee_bps: u32` | `set_default_fee` |
+| `fee_account_set` | none | map | `account: Address` | `set_fee_account` |
+| `fee_authority_set` | none | map | `authority: Address` | `set_fee_authority` |
+| `resolver_set` | none | map | `resolver: Address` | `set_resolver` |
+| `fee_granted` | `pid: BytesN<32>` | map | `fee_bps: u32`, `expires_at: u64` | `grant_fee` |
+| `token_added` | none | map | `token: Address`, `issuer: Option<Address>` | `add_token`, init; `Void` is the native asset |
+| `token_removed` | none | map | `token: Address` | `remove_token` |
+| `entries_paused` | none | map | none | `pause_entries` |
+| `entries_unpaused` | none | map | none | `unpause` |
+| `stopped` | none | map | `until: u64`, `renewal: bool` | `stop` |
+| `stop_lifted` | none | map | none | `lift_stop` |
+| `timelock_set` | none | map | `secs: u64`, `effective_at: u64` | `set_timelock`; `effective_at` is now for a raise |
+| `upgrade_proposed` | none | map | `wasm_hash: BytesN<32>`, `version: String`, `executable_at: u64`, `expires_at: u64` | `propose_upgrade` |
+| `upgrade_cancelled` | none | map | `wasm_hash: BytesN<32>` | `cancel_upgrade` |
+| `upgrade_completed` | none | map | `wasm_hash: BytesN<32>`, `version: String` | `apply_upgrade` |
+| `upgrades_renounced` | none | map | none | `renounce_upgrades` |
+| `fees_swept` | `token: Address` | map | `amount: i128` | `sweep_fees` |
+
+A unit test reads this table and fails unless it matches the contract's event specs exactly.
+
+### 10.1 Event bytes
+
+A transaction holds at most 16,384 bytes of contract events, the token's included. Measured on the SDK 30 host, whose test assets have the three-letter code `aaa`, an award paid at once costs, per item in a `FromRelease` pool, 768 bytes to a G, 760 to a C, 836 to an M and 828 to a W: the fee's `transfer` (240), the recipient's `transfer` (236 to 300) and `awarded` (284 to 296). An `OnTop` pool has no fee transfer. A settlement adds `settlement_executed` (240 bytes); an `Award` action costs what an award paid at once does, and a `PayRequest` pays with `released`, 20 bytes more than `awarded`, and only to a G or a C, since a muxed recipient can't request payment. A token transfer names its asset as `CODE:ISSUER` in a topic, so a twelve-letter code adds 12 bytes to each transfer, 24 to an item that pays a fee.
+
+The `authorized` call before each payout (section 9) emits no event, so these sizes hold. So `MAX_BATCH` is 18 (Q2). The largest batch is a settlement of 18 `Award` actions to M recipients in a `FromRelease` pool of a twelve-letter asset: `240 + 18 * (836 + 24) = 15,720` bytes. At 19 that batch is 16,580 bytes and fails. The unit tests measure awards, settlement awards and paid requests at `MAX_BATCH` for every recipient and fee mode, and add the longest code's bytes.
+
+## 11. Invariants
+
+Each one is a property test in `TEST-PLAN.md`.
+
+For a pool, its liability is what the contract owes on its behalf: while Open, `owner_funded + backer_funded - withdrawn - released + sum(held)`; once Cancelled, `refundable - sum(refunds paid) + residual_held + sum(held)`.
+
+1. Everything a pool pays out (award payouts and their fees, withdrawals, the owner residual, refunds and withdrawn contributions), plus what it holds for recipients, is at most the sum of every contribution ever credited to it.
+2. `allocated <= owner_funded + backer_funded - withdrawn`.
+3. For every award, `released + scheduled <= amount`.
+4. `manager_allocated <= manager_allowance`.
+5. In a goal pool, nothing is funded from `goal_by`, and nothing is awarded or raised while the goal is unmet.
+6. Money leaves only to an award's recorded recipient, a recorded funder, the owner, or the fee account.
+7. Each id is created once. A release entry pays at most once, and never before its `not_before` unless the owner approves a request early (`approve_request`).
+8. For each token, the contract's balance is at least the sum of the liabilities of that token's pools plus `FeeOwed(token)`. The difference is surplus that no entrypoint can move.
+9. A locked pool's money leaves only as award payouts, through a settlement, or by a cancel from the long stop.
+10. `settle_by` and `goal_by` only move forward.
+11. No award is created or raised for a payee on the refused list (section 6) at that moment.
+12. Held payments never expire: no cancel, long stop or settlement reduces `held`; only `claim` pays it, to the recorded recipient.
+13. A pool's `fee_bps` and `fee_mode` never change after create, `fee_bps <= 1,000`, and every fee is the floor of the amount times `fee_bps` over 10,000.
+14. The admin never moves pool money, edits an award or changes a live pool's fee. The Resolver moves pool money only by `approve_release` to the recorded recipient, or by a settlement at least its pool's `settlement_notice` (7 days or more) after it was proposed. Its `decline_settlement_request` moves no money and changes nothing but the pool's `settlement_requested`. It is never made a payee: `award`, `raise` and a settlement `Award` refuse the Resolver of that moment (invariant 11). It can never approve or settle a payment to itself: `approve_release` and a settlement `PayRequest` refuse an award whose recipient is the Resolver of that moment. An award made before its recipient became the Resolver keeps paying that recipient by every other path (section 15, item 29).
+15. Refunds of a Cancelled pool pay each backer `floor(amount * refundable / backer_funded)` once, where `refundable = min(unallocated, backer_funded)` at cancel, so no backer gets back more than it put in, and they sum to at most `refundable`. Backers are covered before any owner residual.
+16. From `long_stop`, anyone with no role signature can bring a pool to Cancelled and refund its backers: every award can expire, every Disputed or `AwaitingApproval` entry can be voided, every other Pending entry is executable (a request at most `MAX_REVIEW` after the long stop, since none is made from it), and `cancel` needs no auth.
+17. The pause never blocks an exit. A stop never runs past `STOP_MAX` from its start unless it is renewed once, while an upgrade is pending, to at most that proposal's `executable_at + STOP_RENEWAL_SLACK`; each proposal carries at most one renewal. A new incident starts at least one timelock in force after the last one ended.
+18. Every entrypoint requires at most one authorization.
+19. Every payout of an award emits exactly one payout event with `to` and `to_muxed_id`.
+20. Pool v1 writes no 1.8.0 or 2.1.0 key except `Admin`, reads none except `Admin` and the presence of `Version`, and emits none of 1.8.0's topics.
+21. Pool v1 calls no contract other than registered tokens.
+22. An upgrade installs only a Wasm hash, only through the admin, only from `executable_at` to `expires_at`; propose and apply work before init; nothing can be proposed after renounce.
+23. A payout tries no transfer to a recipient whose base address the token says can't hold it (`authorized` is not `Ok(true)`); it holds the net amount instead. Only a refusal `authorized` can't report, a trustline limit, reaches a failed transfer.
+24. A `withdraw` never leaves `unallocated` below `backer_funded`: it takes only money the owner funded and nobody was awarded, so a cancel right after it refunds every open backer contribution in full.
+25. No `withdraw` lands while a settlement is pending, so the money a settlement was proposed against leaves the pool during its notice only as award payouts.
+
+## 12. The in-place upgrade
+
+### 12.1 What happens
+
+The upgrade swaps only the executable at the events contract's address. The address, every storage entry, their TTLs and the token balances (held in each SAC, keyed by the contract's address) all stay. 1.8.0's `apply_upgrade` calls `update_current_contract`, which takes effect when that invocation ends, so 1.8.0's code finishes the call: it writes `Version` "3.3.0", removes its `PendingUpgrade` and emits `upgrade_applied` and `upgraded`. The next invocation runs pool v1. The constructor never runs on upgrade, so pool v1 is set up by `init_from_events_v1`.
+
+### 12.2 Before init
+
+Until `Config` exists, every entrypoint returns `NotInitialized` except `init_from_events_v1`, `version()`, `upgrade_proposal()`, `propose_upgrade`, `cancel_upgrade` and `apply_upgrade`. Those work on the stored `Admin` and `PRE_INIT_TIMELOCK`, so a failed or skipped init can't leave the address without an upgrade path. Nothing moves money in this state.
+
+### 12.3 `init_from_events_v1(cfg: PoolConfig)`
+
+- Authorizer: `cfg.admin`, which must equal the stored `Admin` (`Unauthorized`).
+- Preconditions, in this order: `Config` is absent (`AlreadyInitialized`); 1.8.0's `Version` key is present (`NotUpgradedFromEvents`); `cfg.admin` is the stored `Admin` (`Unauthorized`); no upgrade proposal is pending (`UpgradeNotAllowed`). Then the shared init checks, each `InvalidArgument` unless named: the admin, Resolver and fee authority exist; the fee account passes section 6; `default_fee_bps <= MAX_FEE_BPS`; `MIN_TIMELOCK <= timelock_secs <= MAX_TIMELOCK`; the Resolver differs from the admin; every token passes `add_token`'s rules, a repeated one failing `AlreadyExists`.
+- Effects: writes `Config`, `PoolFeeAccount`, `DefaultFeeBps`, `FeeAuthority`, `Resolver`, `TimelockSecs`, each `Token`, and `EntriesPaused = true`. Writes no 1.8.0 key, and doesn't touch `Admin`. Extends the instance and code to the maximum TTL.
+- Events: `initialized`, then one `token_added` per token.
+
+The constructor, `__constructor(cfg: PoolConfig)`, is for fresh deploys only. It writes `Admin = cfg.admin` and runs the same shared checks and effects, without the three guards that only an upgraded instance needs. Production has one init path: the pilot instance is a fresh deploy of the same 1.8.0 Wasm, upgraded and initialized by `init_from_events_v1` like the canonical address.
+
+### 12.4 What the drain must leave
+
+Pool v1 can't read or pay 1.8.0 obligations, so before the upgrade is proposed, the address must be in this state. The contract checks none of it; it is verified on chain beforehand and replayed in the storage tests.
+
+1. 1.8.0's token whitelist no longer holds USDC or XLM, so `create_event` is closed on chain while every exit stays open.
+2. Every 1.8.0 event is terminal: nothing owed (`EventOwedTotal` 0), no unclaimed prize, no `CancellationState`, no `UnclaimedRefund`.
+3. 1.8.0 is paused, so `Paused` is true in storage and a rollback brings back a paused 1.8.0.
+4. The balance of each token equals a listed surplus. Pool v1 attributes it to no pool and can't move it (invariant 8).
+5. The instance and the 1.8.0 code are live, restored if archived, and pool v1's Wasm is uploaded with its code TTL at the maximum.
+
+### 12.5 Rollback
+
+After apply and before the first `fund` at the address, the admin may propose 1.8.0's Wasm hash through pool v1's own `propose_upgrade`. 1.8.0 comes back paused with its keys intact and reads every event, because pool v1 wrote no 1.8.0 key except `Admin`, which has the same type. After the first `fund`, there is no rollback; fixes go forward, because 1.8.0 can't see pool v1's entries. The contract doesn't enforce this: pool v1 will apply 1.8.0's hash after a `fund` too, and the replay (R12) shows the money then sits where 1.8.0 can't reach it. A rolled-back 1.8.0 still reports `Version` "3.3.0", so clients identify the code by its Wasm hash, never by `version()`. A later upgrade forward lands on pool v1 as it was left, initialized and with its configuration, so it needs no second `init_from_events_v1` and would refuse one.
+
+### 12.6 Clients across the boundary
+
+- `version()` on pool v1 returns its compiled "3.3.0" and never reads 1.8.0's `Version`.
+- An indexer splits decoding at 1.8.0's `upgrade_applied` event and pool v1's `initialized`. Topics don't overlap, so a decoder can dispatch on (contract, topic) and the version in force at the ledger.
+- Calls are built against the live contract spec; a call built for 1.8.0's `propose_upgrade(hash, version)` does not match pool v1's `propose_upgrade(admin, hash, version)`.
+
+### 12.7 Testnet
+
+The testnet rehearsal upgrades events 2.1.0 at `CBEODVJGUYCIYTVXD7KI5UG3BJ2UE4T7AGI2TGY3T4Q5GQRFGTRYVTZP`, whose grant state can't be drained. The contract doesn't check the drain, so the rehearsal skips that verification and writes off the test balances; it also proves pool v1 ignores 2.x state. Testnet builds have no timelock, so the timelocked path is proven on the mainnet pilot instance and in the replay.
+
+## 13. Error enum
+
+A fresh `#[contracterror]` enum, `PoolError`, numbered from 1. Clients pick the decoder by contract version, so codes may overlap 1.8.0's. It has 26.
+
+| Code | Name | Meaning |
+|---|---|---|
+| 1 | `NotInitialized` | `Config` absent |
+| 2 | `AlreadyInitialized` | init ran already |
+| 3 | `NotUpgradedFromEvents` | 1.8.0's `Version` absent at init |
+| 4 | `Unauthorized` | the role argument is not the stored role, or the path needs an authorizer the call lacks, such as a muxed recipient's request |
+| 5 | `InvalidAmount` | an amount at most 0, or arithmetic overflow |
+| 6 | `InvalidArgument` | a bad date, flag, combination or hash |
+| 7 | `BatchSize` | 0 items or more than 20 |
+| 8 | `AlreadyExists` | the id is taken |
+| 9 | `NotFound` | no such pool, award, contribution, entry or settlement |
+| 10 | `EntriesPaused` | blocked by the pause |
+| 11 | `Stopped` | blocked by the stop |
+| 12 | `WrongState` | the pool, award, entry or settlement is not in the state the call needs, such as a decline with no settlement requested |
+| 13 | `TooEarly` | a time not yet reached |
+| 14 | `TooLate` | a time already passed |
+| 15 | `InsufficientFunds` | over `unallocated`, `withdrawable` or `releasable` |
+| 16 | `AllowanceExceeded` | over the manager allowance |
+| 17 | `GoalNotMet` | an award in a goal pool below its goal |
+| 18 | `RefusedPayee` | the recipient is on the refused list, or is the Resolver approving or settling its own payment |
+| 19 | `TokenNotSupported` | the token is not registered |
+| 20 | `FeeNotAllowed` | `fee_bps` is above `MAX_FEE_BPS`, or below the default without a live grant at that value |
+| 21 | `StaleState` | `expected_released` differs |
+| 22 | `TransferFailed` | a transfer the call needs failed: `fund` could not collect, or `withdraw`, `withdraw_contribution`, `claim`, `claim_residual` or `sweep_fees` could not pay |
+| 23 | `SettlementNotAllowed` | the ground does not hold, or an action is not allowed for it or follows a `Cancel` |
+| 24 | `SettlementPending` | the call is barred while a settlement is pending, as `withdraw` and `decline_settlement_request` are, or one is already pending |
+| 25 | `UpgradeNotAllowed` | no proposal, one already pending, renounced, or unpause after renounce |
+| 26 | `LimitExceeded` | an extension or stop cap |
+
+## 14. Questions and decisions
+
+The sections above cite these by id. Decided ones are applied where noted; open ones don't change this version's behaviour.
+
+- Q1, open. Does the wallet provider's single contract call carry the `PoolTerms` struct, and `Vec<AwardItem>`, `Vec<RefundItem>` and `Vec<SettlementAction>` arguments, and M and W strings for a `MuxedAddress`? Does `fund` with its nested token transfer authorize under one approval? If `Vec` of structs fails, owner-signed batches become single-item calls.
+- Q2, **decided: `MAX_BATCH` is 18.** Applied in sections 3 and 10.1. Every batch then fits the event limit whatever its recipients, fee mode or asset code, so callers never count bytes. Instruction and footprint costs on the release Wasm can only lower it (TEST-PLAN section 7).
+- Q3, **decided: funders.** At the long stop, money awarded but not released goes back to funders, as specified: anyone may expire any award from the long stop, and cancel returns it. Recipients have had a year to claim or request payment. Held payments are unaffected (invariant 12).
+- Q4, **decided: yes, due amounts only.** Applied in sections 3, 5.2 and 8.3. The owner sets the due schedule when it awards, so a quiet owner can't block it later. Each award item carries `due: Vec<DueItem { amount, due_at }>`, whose amounts sum to the award amount (an empty list means the whole amount is due at once). `request_payment` may ask only for `due_now(a) - a.released - a.scheduled`, where `due_now(a)` sums the items with `due_at <= now`. `raise` and `reduce` adjust the schedule's last item. One open request per award still holds, and the owner can still dispute.
+- Q5, **decided: copied into each pool.** Applied in sections 3, 5.2, 8.2 and 8.5, with the bounds in section 3. At create, the pool stores its own windows (settle grace, settlement notice, goal-extension cap, owner settle-extension cap, long stop, review period), each checked against contract-wide bounds the admin can't widen for a live pool. A later version can never change a live pool's rules. The constants table in section 3 becomes the defaults and bounds.
+- Q6, **decided: the stop always covers one queued patch.** Applied in sections 5.1, 8.6 and 11. A stop lasts at most `STOP_MAX`. While an upgrade proposal is pending it may be renewed once per proposal, and never past that proposal's `executable_at` plus `STOP_RENEWAL_SLACK`. A re-proposal gives no new renewal, and applying the upgrade clears the stop. This replaces the fixed 10-day `STOP_INCIDENT_MAX`, so with a 14-day timelock the longest stop is about 15 days, and it can only last that long while a fix is queued.
+- Q7, **decided: yes, one timelock.** Applied in sections 8.6 and 11. Once a stop has ended, by lapsing, by `lift_stop` or by `apply_upgrade`, a new incident can't start until the timelock in force has passed, so exits stay open for a full timelock between any two incidents. A renewal is unaffected, and `pause_entries` stays available meanwhile since it never blocks an exit.
+- Q8, open. Does `Address::exists()` on an archived C instance force a paid restore, and who pays? Can the replay capture read archived entries? The replay can't answer either: its capture sets every TTL to the largest `u32`, so nothing in it is ever archived.
+- Q9, open. Do wallet providers and the role signers emit `ADDRESS_V2` credentials for role addresses?
+- Q10, open. Money held for a payee that can never receive (a merged G, a lost C) stays held forever under invariant 12. May a settlement return it after a long wait?
+- Q11, **answered.** `contracts/replay` runs SDK 30 testutils at protocol 30. The SDK 30 host refuses a ledger below protocol 30, so it loads the 16 Oct capture (protocol 29) at 30; 1.8.0's SDK 28 Wasm runs there unchanged, drains the capture through its own entrypoints and installs pool v1 through its own upgrade path. "Apply, skip init, upgrade again" holds (TEST-PLAN R4), and so do R1 to R12 and U6. What the capture lacks is replaced by named stand-ins (TEST-PLAN section 5).
+- Q12, open. Should the contract keep a per-token liability total, so it can check invariant 8 and a zero-liability sunset itself? That is one more write per money call.
+- Q13, open. Mainnet USDC is revocable without clawback, so an issuer can deauthorize a C payee and its payment is held. How do explorers show C balances?
+- Q14, open. Should an org be able to award itself on an unlocked grant pool? This version refuses it (refused-list rule 6).
+- Q15, open. `add_token` trusts the issuer the admin passes. Should it check it against the SAC's `name()`?
+- Q16, open. Once OpenZeppelin's upgradeable and pausable modules have a release on SDK 30, should a later version adopt them?
+- Q17, open. A discount is a grant the fee authority signs first and the owner's `create_pool` consumes (section 15, item 4). The alternative is the fee authority signing `create_pool` itself, which leaves the owner's signature off the rules it agrees to.
+- Q18, open. A transfer the token refuses still under-declares write bytes when nothing else in the transaction writes the pool's balance (section 9): a payout to a G at its trustline limit, a `refund` batch in which every transfer fails, the owner residual of a `cancel` the owner can't take, and a fee the fee account can't take on a payout that is itself held. 3.1.0 removes only the payout cases `authorized` can see. Should callers add the pool's balance entry to the declared write bytes when simulation shows a refused transfer, or should the contract ask `authorized` on those paths too?
+
+## 15. Design decisions
+
+Where the design had more than one reasonable answer, the choice it makes and why. Each is open to review.
+
+1. Pools are keyed by `pid = sha256(xdr(owner) || pool_id)` rather than by the pair, so every other key and call can carry one 32-byte pool reference.
+2. Release entries are keyed by `(pid, award, release)`. Keyed by `(pid, release)`, a recipient's `request_payment` could take an id the owner meant to use.
+3. `release` takes a `release` id, because the cosign path writes an entry that `approve_release` names.
+4. A fee discount is a `grant_fee` the owner's `create_pool` consumes, so create keeps one authorizer, the owner. A fee above the default needs no grant: the owner's own signature on `create_pool` agrees to it, and it goes to the fee account, so no one gains by asking it of an owner.
+5. The `Overdue` ground starts the pool's `settle_grace` (14 days by default, never less) after `settle_by`, matching the published rule, and counts awarded but unreleased money, so a crowdfunding pool whose builder stopped delivering can be settled.
+6. `request_settlement` records the owner's ask to call a locked pool off, so that ground is on chain.
+7. While a settlement is pending, awards must be paid at once, and `raise` and `schedule` are refused. `schedule` can't set `not_before` past `settle_by`. Without these, the notice period could be used to block the settlement.
+8. From the long stop, any award can expire and Disputed or `AwaitingApproval` entries can be voided by anyone, so the long stop always works, even with no Resolver (invariant 16).
+9. A failed owner residual is held in `residual_held` and paid by `claim_residual`, so an owner can't block backers' refunds by refusing the residual.
+10. A failed fee transfer accrues in `FeeOwed` and is swept later, so the fee account can't block funding or payouts.
+11. `approve_request` lets the owner pay a request early, or pay one it disputed.
+12. The manager acts only on awards a manager created (`by_manager`). `by_manager` is a flag, not an address, so after `set_manager` the new manager takes over its predecessors' awards.
+13. A cosign pool refuses `pay_now`, `schedule` and `review_secs`, any of which would skip the Resolver's approval. A goal pool can't be locked, so invariant 9 holds as written.
+14. A pending upgrade proposal is never overwritten; it is cancelled first. A stop renews at most once per incident and once per proposal (Q6).
+15. The fee authority is on the refused-payee list with the other role addresses.
+16. From the long stop, `fund`, `award`, `raise`, `schedule` and `request_payment` are refused.
+17. A constructor exists for fresh deploys and shares init with `init_from_events_v1` (section 12.3).
+18. A pool copies its token's issuer at create, so `remove_token` or a later registration can't change a live pool's refused-payee check.
+19. The timelock is capped at `MAX_TIMELOCK`, so a mistyped value can't make upgrades impossible.
+20. Window bounds (section 3): the protective side equals the default; the other side is 90 days of grace, 30 days of notice and two years of long stop.
+21. A due schedule holds at most `MAX_DUE_ITEMS` items with strictly rising dates; `pay_now` and settlement awards have none; amount changes adjust it at its end.
+22. `pause_entries`, `unpause` and `lift_stop` fail `WrongState` when they would change nothing.
+23. `create_pool` takes its terms as one `PoolTerms` struct rather than 11 arguments beside the owner and id. The earlier 13-argument form already passed a struct (`PoolWindows`), so wallets must pass struct arguments either way (Q1); with one struct, the owner signs and `pool_created` repeats the same value, so the platform's check that the event matches its intent is one comparison.
+24. Refusals are named in section 8: a state the call needs is `WrongState`, a cap `LimitExceeded`, a bad date `InvalidArgument`, and the owner calling a funder's exit `Unauthorized`.
+25. A refund share that rounds to 0 closes the contribution and emits `refunded` with `paid = 0`, so the indexer sees every backer settled.
+26. In `release` and `raise`, the manager's own-award check comes straight after the award is found, as in `schedule`, so a manager acting on the owner's award fails `Unauthorized` whatever its other arguments.
+27. `payment_deferred` carries the amount that payout held, matching `held = released - fee - paid` in its payout event; the award's running total is `get_award`'s `held`.
+28. A settlement `Award` skips the manager rule of the refused list (section 6). Without that, an owner could make the Resolver's chosen payee its manager during the notice and fail the execution, as often as the Resolver proposed again.
+29. Invariant 14 holds at award time and at the Resolver's own payout calls. `set_resolver` can't check the new address against existing awards, since the contract never enumerates, so the Resolver is refused when an award is created or raised and when a settlement awards, and an award made before its recipient became the Resolver keeps paying: refusing the payout would take money the recipient was already owed. Such a Resolver can't approve its own cosigned release or pay its own disputed request (`RefusedPayee`); the release waits for the next Resolver or the long stop, and the request for the owner's `approve_request`, the next Resolver or the long stop. The admin still checks off chain that a new Resolver holds no award, as it does for the fee account (section 6).
+30. A request may be made while a settlement is pending, and an open request holds a settlement `Cancel` back until it ends. Refusing requests during the notice would let a settlement reduce money that was due without the recipient having asked for it.
+31. `withdraw_settlement` works on a Cancelled pool, where a cancel left the settlement Proposed, and clears `pending_settlement` only when it names that settlement.
+32. The payout procedure asks the token's `authorized` before each transfer and holds a payee it refuses without trying one (section 9). `try_transfer` stays as the fallback for what `authorized` can't see. `claim` doesn't ask: its refusal fails the call anyway.
+33. The Resolver declines an owner's request with its own call rather than an empty settlement that blocks the pool for the notice. It is refused while any settlement is pending (`SettlementPending`), rather than clearing both: clearing both would have to withdraw a settlement on another ground too, or leave one on `OwnerRequest` whose ground is gone. The refusal reuses the existing check and error, and the Resolver withdraws first.
+34. `withdraw` takes up to `withdrawable`, which leaves backers covered, instead of refusing every pool a backer paid into (3.1.0). Goal pools follow the same rule rather than staying refused. The limit is the owner's own money nobody was awarded, which backers never had a claim on: the goal counts `backer_funded` only, so a withdrawal can't change `goal_met`; nothing is awarded before the goal is met, so until then the limit is what the owner put in; and `withdraw_contribution` lowers `backer_funded` and `unallocated` by the same amount, so it can't leave another backer short. Refusing goal pools would keep an owner's own contribution stuck until a cancel, and a goal pool can't be locked (item 13). A withdrawal over the limit fails `InsufficientFunds`, as one over `unallocated` did; `WrongState` is left for a locked pool.
+35. `withdraw` is refused while a settlement is pending (`SettlementPending`, the check `raise` and `schedule` use), rather than letting a settlement's `Award` cap itself at `unallocated - backer_funded`. The owner's money is what the Resolver proposed to pay from; capping the award instead would change what a proposed settlement pays after its hash was published, and an owner with no backers could still empty the pool under it. Paying awards at once stays open during the notice, as before. A locked pool still fails `WrongState` first, since only a locked pool can carry a requested settlement.
+
+## 16. Appendix: 1.8.0 key names and event topics
+
+The disjointness test holds these lists, taken from tag `events-v1.8.0` (`contracts/events/src/types.rs` and `events.rs`); 2.1.0 adds none.
+
+Storage key names (41): `Admin`, `PendingAdmin`, `FeeAccount`, `FeeBps`, `Paused`, `DeploymentSeq`, `ProfileContract`, `SupportedToken`, `NextEventId`, `Event`, `EventManager`, `EventWinnerCount`, `EventWinnerAt`, `ContributorAmount`, `ContributorCount`, `ContributorAt`, `ContributorSlot`, `MilestoneClaimed`, `CrowdfundingMilestonesClaimed`, `CancellationState`, `Version`, `PendingUpgrade`, `MigratedToVersion`, `OpSeen`, `SupportedTokenCount`, `SupportedTokenAt`, `SupportedTokenSlot`, `NonOwnerContributionTotal`, `EventPrizeAward`, `EventUnclaimedPrizes`, `EventPrizeClaimExpiry`, `PendingManager`, `EventOwedTotal`, `MigrationCursor`, `GrantRoster`, `GrantProgress`, `UnclaimedRefund`, `PausedAt`, `PausedSeconds`, `ReleaseValidator`, `PendingReleaseValidator`.
+
+Pool v1 shares `Admin` and checks the presence of `Version`; it uses no other name on this list.
+
+Event topics (34): `event_created`, `event_cancelled`, `manager_proposed`, `manager_changed`, `pending_manager_cancelled`, `funds_added`, `contributor_refunded`, `winner_awarded`, `cancellation_started`, `milestone_fee_charged`, `milestone_forfeited`, `refund_deferred`, `owner_residual_refunded`, `winners_selected`, `winner_paid`, `milestone_claimed`, `token_registered`, `token_deregistered`, `admin_updated`, `pending_admin_set`, `fee_account_updated`, `release_validator_proposed`, `validator_proposal_cancelled`, `release_validator_updated`, `management_reclaimed`, `fee_bps_updated`, `profile_contract_updated`, `paused`, `unpaused`, `upgraded`, `pending_upgrade_proposed`, `pending_upgrade_cancelled`, `upgrade_applied`, `migrated`.
+
+Pool v1 uses none of these.
