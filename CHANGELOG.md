@@ -2,7 +2,7 @@
 
 All notable changes to this contract. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Each version is an in-place upgrade at the same address; storage keys are only ever added.
 
-## 3.4.0 - Unreleased
+## 3.4.0 - 2026-12-06
 
 ### Added
 
