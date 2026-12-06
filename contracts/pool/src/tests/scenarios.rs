@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Scenarios shared with the backend's fake pool, which runs the same files and
-// must reach the same events and balances (TEST-PLAN section 1, spike S13).
+// must reach the same events and balances (TEST-PLAN section 1).
 use std::string::String;
 use std::vec::Vec;
 
