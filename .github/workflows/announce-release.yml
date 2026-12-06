@@ -46,7 +46,7 @@ jobs:
             echo "::notice::DISCORD_RELEASES_WEBHOOK is not set; nothing posted"
             exit 0
           fi
-          if [[ ! $WEBHOOK =~ ^https://discord\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$ ]]; then
+          if [[ ! $WEBHOOK =~ ^https://((ptb|canary)\.)?discord(app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+$ ]]; then
             echo "::error::DISCORD_RELEASES_WEBHOOK is not a Discord webhook URL"
             exit 1
           fi
