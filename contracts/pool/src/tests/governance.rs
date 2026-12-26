@@ -4,7 +4,8 @@ use soroban_sdk::{vec, Address, Env, TryFromVal, Val};
 use crate::errors::PoolError;
 use crate::events;
 use crate::limits::{
-    ADMIN_PENDING_WINDOW, DAY, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY, STOP_MAX, STOP_RENEWAL_SLACK,
+    ADMIN_PENDING_WINDOW, DAY, MIN_GUARDIAN_CHANGE_DELAY, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY,
+    STOP_MAX, STOP_RENEWAL_SLACK,
 };
 use crate::storage::PoolKey;
 use crate::testutils::fixtures::{
@@ -20,16 +21,17 @@ fn stored<T: TryFromVal<Env, Val>>(fixture: &Fixture, key: PoolKey) -> Option<T>
         .as_contract(&fixture.pool, || fixture.env.storage().instance().get(&key))
 }
 
-// The admin stops, renews the stop to its cap while an upgrade is pending,
+// The admin stops, proposes a fix a day later, renews the stop to its cap,
 // lifts it and applies the upgrade. The renewal needs a guardian in force.
 #[test]
 fn the_stop_and_upgrade_sequence() {
     let fixture = Fixture::deployed();
     let (admin, client) = (&fixture.admin, &fixture.client);
-    let wasm_hash = fixture.propose_successor();
-    let executable_at = START + MIN_TIMELOCK;
-    let cap = executable_at + STOP_RENEWAL_SLACK;
     client.stop(admin, &(START + STOP_MAX));
+    fixture.advance(DAY);
+    let wasm_hash = fixture.propose_successor();
+    let executable_at = START + DAY + MIN_TIMELOCK;
+    let cap = executable_at + STOP_RENEWAL_SLACK;
 
     assert_eq!(
         contract_error(client.try_stop(admin, &cap)),
@@ -107,7 +109,7 @@ fn role_changes_wait_their_delays() {
 }
 
 #[test]
-fn a_guardian_takes_effect_one_timelock_after_its_proposal() {
+fn the_first_guardian_takes_effect_one_timelock_after_its_proposal() {
     let fixture = Fixture::deployed();
     let (admin, client) = (&fixture.admin, &fixture.client);
     let guardian = fixture.account();
@@ -132,7 +134,7 @@ fn a_guardian_takes_effect_one_timelock_after_its_proposal() {
     assert_eq!(client.guardian(), None);
 
     fixture.set_time(effective_at - 1);
-    client.stop(admin, &(effective_at - 1 + STOP_MAX));
+    client.stop(admin, &(effective_at - 1 + DAY));
     fixture.propose_successor();
     assert_eq!(
         contract_error(client.try_guardian_lift_stop(&guardian)),
@@ -163,9 +165,67 @@ fn a_guardian_takes_effect_one_timelock_after_its_proposal() {
         client.guardian_pending(),
         Some(GuardianPending {
             guardian: next,
-            effective_at: effective_at + MIN_TIMELOCK,
+            effective_at: effective_at + MIN_GUARDIAN_CHANGE_DELAY,
         })
     );
+}
+
+#[test]
+fn a_replacement_guardian_waits_a_week_or_a_longer_timelock() {
+    for timelock in [MIN_TIMELOCK, MIN_GUARDIAN_CHANGE_DELAY + DAY] {
+        let fixture = Fixture::deployed();
+        let (admin, client) = (&fixture.admin, &fixture.client);
+        let (guardian, next) = (fixture.install_guardian(), fixture.account());
+        client.set_timelock(admin, &timelock);
+        client.propose_guardian(admin, &next);
+        let effective_at = START + timelock.max(MIN_GUARDIAN_CHANGE_DELAY);
+
+        // Until then the one it replaces still cancels an upgrade.
+        fixture.propose_successor();
+        fixture.set_time(effective_at - 1);
+        client.guardian_cancel_upgrade(&guardian);
+
+        fixture.set_time(effective_at);
+        assert_eq!(client.guardian(), Some(next));
+        assert_eq!(
+            contract_error(client.try_guardian_lift_stop(&guardian)),
+            PoolError::Unauthorized
+        );
+    }
+}
+
+// Someone holding the admin's keys names a guardian of their own, then stops
+// the exits late enough for that guardian to be in force before the stop ends,
+// so it renews and their code lands inside it. That leaves the exits open for
+// four days first; a second earlier and the stop ends too soon to renew.
+#[test]
+fn a_stop_cannot_hide_the_replacement_of_the_guardian() {
+    let in_force = START + MIN_GUARDIAN_CHANGE_DELAY;
+    let earliest = in_force - STOP_MAX + 1;
+    assert!(earliest - START > 4 * DAY);
+    for (stopped_at, hidden) in [(START, false), (earliest - 1, false), (earliest, true)] {
+        let fixture = Fixture::deployed();
+        let (admin, client) = (&fixture.admin, &fixture.client);
+        fixture.install_guardian();
+        client.propose_guardian(admin, &fixture.account());
+        fixture.set_time(stopped_at);
+        client.stop(admin, &(stopped_at + STOP_MAX));
+
+        fixture.set_time(client.guardian_pending().unwrap().effective_at);
+        fixture.propose_successor();
+        let cap = fixture.now() + MIN_TIMELOCK + STOP_RENEWAL_SLACK;
+        let renewed = client.try_stop(admin, &cap);
+        if hidden {
+            assert_eq!(renewed, Ok(Ok(())));
+        } else {
+            assert_eq!(contract_error(renewed), PoolError::LimitExceeded);
+            assert_eq!(
+                contract_error(client.try_stop(admin, &(fixture.now() + 1))),
+                PoolError::LimitExceeded
+            );
+            assert!(client.stop_state().unwrap().until <= fixture.now());
+        }
+    }
 }
 
 #[test]
@@ -304,9 +364,10 @@ fn a_renewal_needs_a_guardian_in_force() {
     let fixture = Fixture::deployed();
     let (admin, client) = (&fixture.admin, &fixture.client);
     client.propose_guardian(admin, &fixture.account());
-    fixture.propose_successor();
     client.stop(admin, &(START + STOP_MAX));
-    let cap = START + MIN_TIMELOCK + STOP_RENEWAL_SLACK;
+    fixture.advance(DAY);
+    fixture.propose_successor();
+    let cap = START + DAY + MIN_TIMELOCK + STOP_RENEWAL_SLACK;
 
     assert_eq!(
         contract_error(client.try_stop(admin, &cap)),
@@ -353,8 +414,9 @@ fn the_guardian_lifts_only_a_renewed_stop() {
         contract_error(client.try_guardian_lift_stop(&guardian)),
         PoolError::WrongState
     );
-    fixture.propose_successor();
     client.stop(admin, &(START + STOP_MAX));
+    fixture.advance(DAY);
+    fixture.propose_successor();
     for other in [admin, &fixture.account()] {
         assert_eq!(
             contract_error(client.try_guardian_lift_stop(other)),
@@ -365,7 +427,7 @@ fn the_guardian_lifts_only_a_renewed_stop() {
         contract_error(client.try_guardian_lift_stop(&guardian)),
         PoolError::WrongState
     );
-    let cap = START + MIN_TIMELOCK + STOP_RENEWAL_SLACK;
+    let cap = START + DAY + MIN_TIMELOCK + STOP_RENEWAL_SLACK;
     client.stop(admin, &cap);
     fixture.advance(60);
 
@@ -379,14 +441,14 @@ fn the_guardian_lifts_only_a_renewed_stop() {
     assert_eq!(
         client.stop_state(),
         Some(StopState {
-            until: START + 60,
+            until: START + DAY + 60,
             started_at: START,
             renewed: true,
         })
     );
     // The gap before a new incident runs from the guardian's lift too.
     assert_eq!(
-        contract_error(client.try_stop(admin, &(START + 61))),
+        contract_error(client.try_stop(admin, &(START + DAY + 61))),
         PoolError::LimitExceeded
     );
 }

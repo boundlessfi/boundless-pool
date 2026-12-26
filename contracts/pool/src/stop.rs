@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
+use core::cmp::max;
+
 use soroban_sdk::{Address, Env};
 
 use crate::access;
 use crate::errors::PoolError;
 use crate::events;
 use crate::governance;
-use crate::limits::{STOP_MAX, STOP_RENEWAL_SLACK};
+use crate::limits::{MIN_STOP_GAP, STOP_MAX, STOP_RENEWAL_SLACK};
 use crate::storage;
 use crate::types::{StopIncident, StopState};
 use crate::upgrade;
@@ -40,10 +42,11 @@ fn open_incident(env: &Env, until: u64) -> Result<(), PoolError> {
         return Err(PoolError::LimitExceeded);
     }
     // A stop blocks exits, so incidents back to back could hold funds with no
-    // end. Between two incidents exits stay open for one full timelock in
-    // force, counted from when the last one ended.
+    // end. Between two incidents exits stay open for MIN_STOP_GAP, or for the
+    // timelock in force if longer, counted from when the last one ended.
+    let gap = max(upgrade::timelock_in_force(env)?, MIN_STOP_GAP);
     if storage::stop_incident(env).is_some()
-        && now < storage::stopped_until(env).saturating_add(upgrade::timelock_in_force(env)?)
+        && now < storage::stopped_until(env).saturating_add(gap)
     {
         return Err(PoolError::LimitExceeded);
     }

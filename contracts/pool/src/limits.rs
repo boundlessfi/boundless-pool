@@ -34,9 +34,24 @@ pub const STOP_MAX: u64 = 72 * HOUR;
 pub const STOP_RENEWAL_SLACK: u64 = 24 * HOUR;
 
 #[cfg(not(feature = "testnet"))]
-pub const MIN_TIMELOCK: u64 = 7 * DAY;
+pub const MIN_TIMELOCK: u64 = 2 * DAY;
 #[cfg(feature = "testnet")]
 pub const MIN_TIMELOCK: u64 = 0;
+
+// The least time exits stay open between two stops. The timelock can be
+// shorter than a stop, so it can't be the only bound on the gap.
+#[cfg(not(feature = "testnet"))]
+pub const MIN_STOP_GAP: u64 = 7 * DAY;
+#[cfg(feature = "testnet")]
+pub const MIN_STOP_GAP: u64 = 0;
+
+// The least wait to replace a guardian in force. It is days longer than a
+// stop, so nobody can swap the address that may cancel an upgrade while the
+// exits are held.
+#[cfg(not(feature = "testnet"))]
+pub const MIN_GUARDIAN_CHANGE_DELAY: u64 = 7 * DAY;
+#[cfg(feature = "testnet")]
+pub const MIN_GUARDIAN_CHANGE_DELAY: u64 = 0;
 
 #[cfg(not(feature = "testnet"))]
 pub const PRE_INIT_TIMELOCK: u64 = DAY;

@@ -4,18 +4,21 @@
 //! is: 3.1.0 with pools of every kind (TEST-PLAN R13), 3.2.0 with grant pools
 //! under a pending settlement (R14), 3.2.1 with a pool at the default fee
 //! before one above it (R15), and 3.3.0 with an award under a reserved id, a
-//! settlement and an admin rotation that predate 3.4.0 (R16).
+//! settlement and an admin rotation that predate 3.4.0 (R16), and 3.4.0 with a
+//! guardian, a stop behind it and the 7-day timelock it could not go under (R17).
 
 use std::vec::Vec as StdVec;
 
 use boundless_pool::errors::PoolError;
-use boundless_pool::limits::{DAY, MIN_TIMELOCK, SETTLEMENT_EXECUTE_WINDOW};
+use boundless_pool::limits::{
+    DAY, MIN_GUARDIAN_CHANGE_DELAY, MIN_STOP_GAP, MIN_TIMELOCK, SETTLEMENT_EXECUTE_WINDOW,
+};
 use boundless_pool::testutils::fixtures::{
     contract_error, plain, windows, Fixture, DEFAULT_FEE_BPS, GOAL_BY, SETTLE_BY,
 };
 use boundless_pool::types::{
-    Award, AwardItem, ConfigView, Contribution, FeeMode, Ground, GuardianPending, Pool, PoolTerms,
-    RefundItem, Settlement, SettlementAction, SettlementState,
+    Award, AwardItem, ConfigView, Contribution, FeeMode, Ground, GuardianPending, Pool, PoolConfig,
+    PoolTerms, RefundItem, Settlement, SettlementAction, SettlementState,
 };
 use soroban_sdk::{vec, Address, BytesN, Executable, String, Vec};
 
@@ -120,14 +123,17 @@ fn withdraw_refusal(fixture: &Fixture, pid: &BytesN<32>, amount: i128) -> PoolEr
     contract_error(fixture.client.try_withdraw(pid, &amount))
 }
 
+/// The shortest timelock releases up to 3.4.0 accept.
+const PREVIOUS_MIN_TIMELOCK: u64 = 7 * DAY;
+
 /// Deploys `version` fresh with the fixtures' roles, unpaused.
 fn deploy(fixture: &Fixture, version: &str) {
     let env = &fixture.env;
-    env.register_at(
-        &fixture.pool,
-        released_wasm(version).as_slice(),
-        (fixture.config(),),
-    );
+    let config = PoolConfig {
+        timelock_secs: PREVIOUS_MIN_TIMELOCK,
+        ..fixture.config()
+    };
+    env.register_at(&fixture.pool, released_wasm(version).as_slice(), (config,));
     fixture.client.unpause(&fixture.admin);
     assert_eq!(fixture.client.version(), String::from_str(env, version));
 }
@@ -412,7 +418,7 @@ fn a_3_3_0_instance_upgrades_in_place_and_takes_up_the_guardian_the_window_and_r
     let settlement = fixture.propose_settlement(&pid, &Ground::Overdue, &actions);
     let release = propose_release(&fixture);
     // A rotation proposed under 3.3.0, a day before the upgrade applies.
-    fixture.advance(MIN_TIMELOCK - DAY);
+    fixture.advance(PREVIOUS_MIN_TIMELOCK - DAY);
     let admin = fixture.account();
     client.propose_admin(&fixture.admin, &admin);
     let before = (
@@ -484,7 +490,7 @@ fn a_3_3_0_instance_upgrades_in_place_and_takes_up_the_guardian_the_window_and_r
     // and can then cancel the upgrade the admin proposes.
     let guardian = fixture.account();
     client.propose_guardian(&admin, &guardian);
-    let effective_at = fixture.now() + MIN_TIMELOCK;
+    let effective_at = fixture.now() + PREVIOUS_MIN_TIMELOCK;
     assert_eq!(
         client.guardian_pending(),
         Some(GuardianPending {
@@ -504,4 +510,62 @@ fn a_3_3_0_instance_upgrades_in_place_and_takes_up_the_guardian_the_window_and_r
     client.guardian_cancel_upgrade(&guardian);
     assert_eq!(client.upgrade_proposal(), None);
     fixture.assert_books();
+}
+
+#[test]
+#[ignore = "needs the release Wasm; run scripts/replay.sh"]
+fn a_3_4_0_instance_upgrades_in_place_and_lowers_its_timelock() {
+    let fixture = Fixture::unregistered();
+    deploy(&fixture, "3.4.0");
+    let (admin, client) = (&fixture.admin, &fixture.client);
+    assert_eq!(
+        contract_error(client.try_set_timelock(admin, &MIN_TIMELOCK)),
+        PoolError::InvalidArgument
+    );
+    let guardian = fixture.account();
+    client.propose_guardian(admin, &guardian);
+    fixture.advance(PREVIOUS_MIN_TIMELOCK);
+    client.stop(admin, &(fixture.now() + DAY));
+    client.lift_stop(admin);
+    let lifted = fixture.now();
+
+    let (upgraded_at, before) = upgrade_to_release(&fixture);
+
+    assert_eq!(upgraded_at, lifted + PREVIOUS_MIN_TIMELOCK);
+    assert_eq!(client.config(), before);
+    assert_eq!(client.guardian(), Some(guardian));
+    assert_eq!(client.timelock(), PREVIOUS_MIN_TIMELOCK);
+
+    // The lowering waits out the 7 days in force.
+    client.set_timelock(admin, &MIN_TIMELOCK);
+    let effective_at = upgraded_at + PREVIOUS_MIN_TIMELOCK;
+    fixture.set_time(effective_at - 1);
+    assert_eq!(client.timelock(), PREVIOUS_MIN_TIMELOCK);
+    fixture.set_time(effective_at);
+    assert_eq!(client.timelock(), MIN_TIMELOCK);
+    client.propose_upgrade(admin, &fixture.hash(), &fixture.text("next"));
+    assert_eq!(
+        client.upgrade_proposal().unwrap().executable_at,
+        effective_at + MIN_TIMELOCK
+    );
+
+    // Replacing the guardian still takes a week.
+    client.propose_guardian(admin, &fixture.account());
+    assert_eq!(
+        client.guardian_pending().unwrap().effective_at,
+        effective_at + MIN_GUARDIAN_CHANGE_DELAY
+    );
+    client.cancel_guardian(admin);
+
+    // A stop still leaves exits open for a week after the last one.
+    client.cancel_upgrade(admin);
+    client.stop(admin, &(effective_at + DAY));
+    client.lift_stop(admin);
+    fixture.advance(MIN_STOP_GAP - 1);
+    assert_eq!(
+        contract_error(client.try_stop(admin, &(fixture.now() + DAY))),
+        PoolError::LimitExceeded
+    );
+    fixture.advance(1);
+    client.stop(admin, &(fixture.now() + DAY));
 }

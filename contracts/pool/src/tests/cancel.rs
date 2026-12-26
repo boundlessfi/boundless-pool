@@ -5,7 +5,7 @@ use soroban_sdk::{vec, Address, BytesN, Vec};
 
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::{DAY, MAX_BATCH, MIN_TIMELOCK, STOP_MAX};
+use crate::limits::{DAY, MAX_BATCH, MIN_STOP_GAP, STOP_MAX};
 use crate::testutils::fixtures::{contract_error, edit_trustline, Fixture, GOAL_BY, START};
 use crate::types::{CancelReason, Contribution, PoolStatus, PoolTerms, RefundItem};
 
@@ -775,7 +775,7 @@ fn cancel_refund_and_claim_residual_are_blocked_only_by_the_stop() {
     fixture.client.pause_entries(&fixture.admin);
     fixture.deauthorize(&backing.owner);
     fixture.client.cancel(&backing.pid);
-    fixture.advance(MIN_TIMELOCK);
+    fixture.advance(MIN_STOP_GAP);
     fixture
         .client
         .stop(&fixture.admin, &(fixture.now() + STOP_MAX));

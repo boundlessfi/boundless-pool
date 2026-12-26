@@ -46,6 +46,13 @@
       "source": "GitHub release v3.3.0 of boundlessfi/boundless-pool (d2ed162), built by scripts/reproducible-build.sh, stellar CLI 30.0.1, Rust 1.93.0",
       "soroban_sdk": "30.0.0",
       "contractmeta_version": "3.3.0"
+    },
+    {
+      "file": "pool-3.4.0.wasm",
+      "sha256": "33f4945fd35aed46abc04a17a56131cb53679c02f0675e86fe702d26730e4839",
+      "source": "GitHub release v3.4.0 of boundlessfi/boundless-pool (9ae8ec9), built by scripts/reproducible-build.sh, stellar CLI 30.0.1, Rust 1.93.0",
+      "soroban_sdk": "30.0.0",
+      "contractmeta_version": "3.4.0"
     }
   ],
   "surplus": {

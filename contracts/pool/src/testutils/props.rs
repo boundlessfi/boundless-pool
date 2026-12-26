@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 use core::cell::RefCell;
+use core::cmp::max;
 use core::fmt::Debug;
 use std::string::String;
 use std::vec;
@@ -22,8 +23,8 @@ use crate::errors::PoolError;
 use crate::governance;
 use crate::limits::{
     ADMIN_PENDING_WINDOW, BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MAX_TIMELOCK,
-    MIN_TIMELOCK, RESOLVER_CHANGE_DELAY, RESOLVER_SETTLE_EXTENSION_MAX, SETTLEMENT_EXECUTE_WINDOW,
-    STOP_MAX, STOP_RENEWAL_SLACK,
+    MIN_GUARDIAN_CHANGE_DELAY, MIN_STOP_GAP, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY,
+    RESOLVER_SETTLE_EXTENSION_MAX, SETTLEMENT_EXECUTE_WINDOW, STOP_MAX, STOP_RENEWAL_SLACK,
 };
 use crate::releases;
 use crate::storage;
@@ -1721,7 +1722,7 @@ impl World {
                     snapshot
                         .incident
                         .as_ref()
-                        .map(|_| snapshot.stopped_until + gov.timelock),
+                        .map(|_| snapshot.stopped_until + max(gov.timelock, MIN_STOP_GAP)),
                 ]
                 .into_iter()
                 .flatten()
@@ -1946,11 +1947,13 @@ impl World {
                 );
             }
             if let Some(last) = before.incident.as_ref() {
-                // One timelock in force at the new incident's start, which
-                // a raise lengthens and a lowering shortens once in force.
+                // MIN_STOP_GAP, or the timelock in force at the new incident's
+                // start if longer, which a raise lengthens and a lowering
+                // shortens once in force.
                 assert!(
                     incident.started_at == last.started_at
-                        || incident.started_at >= before.stopped_until + before.gov.timelock,
+                        || incident.started_at
+                            >= before.stopped_until + max(before.gov.timelock, MIN_STOP_GAP),
                     "invariant 17"
                 );
             }
@@ -2002,9 +2005,15 @@ impl World {
                 assert_eq!(after.resolver_pending, change, "invariant 17");
             }
             Gov::ProposeGuardian(guardian) => {
+                // The first guardian waits the timelock, and a replacement
+                // at least MIN_GUARDIAN_CHANGE_DELAY.
+                let delay = match before.guardian {
+                    Some(_) => max(before.timelock, MIN_GUARDIAN_CHANGE_DELAY),
+                    None => before.timelock,
+                };
                 let change = GuardianPending {
                     guardian: guardian.clone(),
-                    effective_at: now + before.timelock,
+                    effective_at: now + delay,
                 };
                 assert_eq!(after.guardian_pending, Some(change), "invariant 17");
             }
