@@ -23,8 +23,8 @@ use crate::errors::PoolError;
 use crate::governance;
 use crate::limits::{
     ADMIN_PENDING_WINDOW, BPS_DENOMINATOR, DAY, HOUR, MAX_BATCH, MAX_REVIEW, MAX_TIMELOCK,
-    MIN_STOP_GAP, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY, RESOLVER_SETTLE_EXTENSION_MAX,
-    SETTLEMENT_EXECUTE_WINDOW, STOP_MAX, STOP_RENEWAL_SLACK,
+    MIN_GUARDIAN_CHANGE_DELAY, MIN_STOP_GAP, MIN_TIMELOCK, RESOLVER_CHANGE_DELAY,
+    RESOLVER_SETTLE_EXTENSION_MAX, SETTLEMENT_EXECUTE_WINDOW, STOP_MAX, STOP_RENEWAL_SLACK,
 };
 use crate::releases;
 use crate::storage;
@@ -2005,9 +2005,15 @@ impl World {
                 assert_eq!(after.resolver_pending, change, "invariant 17");
             }
             Gov::ProposeGuardian(guardian) => {
+                // The first guardian waits the timelock, and a replacement
+                // at least MIN_GUARDIAN_CHANGE_DELAY.
+                let delay = match before.guardian {
+                    Some(_) => max(before.timelock, MIN_GUARDIAN_CHANGE_DELAY),
+                    None => before.timelock,
+                };
                 let change = GuardianPending {
                     guardian: guardian.clone(),
-                    effective_at: now + before.timelock,
+                    effective_at: now + delay,
                 };
                 assert_eq!(after.guardian_pending, Some(change), "invariant 17");
             }

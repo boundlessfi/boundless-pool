@@ -45,6 +45,14 @@ pub const MIN_STOP_GAP: u64 = 7 * DAY;
 #[cfg(feature = "testnet")]
 pub const MIN_STOP_GAP: u64 = 0;
 
+// The least wait to replace a guardian in force. It is days longer than a
+// stop, so nobody can swap the address that may cancel an upgrade while the
+// exits are held.
+#[cfg(not(feature = "testnet"))]
+pub const MIN_GUARDIAN_CHANGE_DELAY: u64 = 7 * DAY;
+#[cfg(feature = "testnet")]
+pub const MIN_GUARDIAN_CHANGE_DELAY: u64 = 0;
+
 #[cfg(not(feature = "testnet"))]
 pub const PRE_INIT_TIMELOCK: u64 = DAY;
 #[cfg(feature = "testnet")]

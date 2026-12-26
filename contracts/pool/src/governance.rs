@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
+use core::cmp::max;
+
 use soroban_sdk::{Address, Env};
 
 use crate::access;
 use crate::address;
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::RESOLVER_CHANGE_DELAY;
+use crate::limits::{MIN_GUARDIAN_CHANGE_DELAY, RESOLVER_CHANGE_DELAY};
 use crate::storage;
 use crate::types::{GuardianPending, ResolverPending};
 use crate::upgrade;
@@ -130,13 +132,17 @@ pub(crate) fn propose_guardian(
     require_unheld(env, &guardian, Role::Guardian)?;
     // A guardian is replaced, never removed, and naming the one in force
     // would change nothing.
-    if guardian_in_force(env).as_ref() == Some(&guardian) {
+    let current = guardian_in_force(env);
+    if current.as_ref() == Some(&guardian) {
         return Err(PoolError::InvalidArgument);
     }
-    let effective_at = env
-        .ledger()
-        .timestamp()
-        .saturating_add(upgrade::timelock_in_force(env)?);
+    let timelock = upgrade::timelock_in_force(env)?;
+    let delay = if current.is_some() {
+        max(timelock, MIN_GUARDIAN_CHANGE_DELAY)
+    } else {
+        timelock
+    };
+    let effective_at = env.ledger().timestamp().saturating_add(delay);
     store_guardian_in_force(env);
     storage::set_guardian_pending(
         env,

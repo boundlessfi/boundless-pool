@@ -10,7 +10,9 @@
 use std::vec::Vec as StdVec;
 
 use boundless_pool::errors::PoolError;
-use boundless_pool::limits::{DAY, MIN_STOP_GAP, MIN_TIMELOCK, SETTLEMENT_EXECUTE_WINDOW};
+use boundless_pool::limits::{
+    DAY, MIN_GUARDIAN_CHANGE_DELAY, MIN_STOP_GAP, MIN_TIMELOCK, SETTLEMENT_EXECUTE_WINDOW,
+};
 use boundless_pool::testutils::fixtures::{
     contract_error, plain, windows, Fixture, DEFAULT_FEE_BPS, GOAL_BY, SETTLE_BY,
 };
@@ -546,6 +548,14 @@ fn a_3_4_0_instance_upgrades_in_place_and_lowers_its_timelock() {
         client.upgrade_proposal().unwrap().executable_at,
         effective_at + MIN_TIMELOCK
     );
+
+    // Replacing the guardian still takes a week.
+    client.propose_guardian(admin, &fixture.account());
+    assert_eq!(
+        client.guardian_pending().unwrap().effective_at,
+        effective_at + MIN_GUARDIAN_CHANGE_DELAY
+    );
+    client.cancel_guardian(admin);
 
     // A stop still leaves exits open for a week after the last one.
     client.cancel_upgrade(admin);

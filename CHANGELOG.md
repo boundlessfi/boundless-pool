@@ -8,6 +8,7 @@ All notable changes to this contract. The format follows [Keep a Changelog](http
 
 - The shortest upgrade timelock is 2 days, down from 7, so one 72-hour stop covers the whole wait for a fix. The longest is still 30 days, and an instance keeps the timelock it has until the admin changes it.
 - After a stop ends, a new one waits at least 7 days, or the timelock if that is longer. It was the timelock alone.
+- Replacing a guardian takes at least 7 days, or the timelock if that is longer, so a stop can't hide the change. The first guardian still waits the timelock.
 
 ## 3.4.0 - 2026-12-06
 
