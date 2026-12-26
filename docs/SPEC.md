@@ -1,6 +1,6 @@
 # boundless-pool v1 specification
 
-Version 3.5.0. Stellar testnet runs 3.4.0; not yet on mainnet. Not audited.
+Version 3.5.0. Stellar testnet runs 3.5.0; not yet on mainnet. Not audited.
 
 This is the document a contract engineer builds pool v1 from and an auditor reviews it against. Section 15 lists the choices where the design had more than one reasonable answer, so reviewers can challenge them, and section 14 the questions this version decided or leaves open. The scenario suite, the address matrix, the upgrade replay cases and the property tests are in `TEST-PLAN.md` beside this file.
 
