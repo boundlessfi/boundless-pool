@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 use crate::errors::PoolError;
 use crate::events;
-use crate::limits::{DAY, HOUR, MIN_TIMELOCK, STOP_MAX, STOP_RENEWAL_SLACK};
+use crate::limits::{DAY, HOUR, MIN_STOP_GAP, MIN_TIMELOCK, STOP_MAX, STOP_RENEWAL_SLACK};
 use crate::storage;
-use crate::testutils::fixtures::{contract_error, Fixture, START};
+use crate::testutils::fixtures::{contract_error, Fixture, START, SUCCESSOR_VERSION};
 use crate::types::StopState;
 
 fn renewal_cap(fixture: &Fixture) -> u64 {
@@ -67,11 +67,11 @@ fn a_stop_holds_until_its_end_and_not_at_it() {
 }
 
 #[test]
-fn a_new_incident_waits_one_timelock_after_the_last_one_ends() {
+fn a_new_incident_waits_the_stop_gap_after_the_last_one_ends() {
     let fixture = Fixture::deployed();
     let until = START + STOP_MAX;
     fixture.client.stop(&fixture.admin, &until);
-    let reopen = until + MIN_TIMELOCK;
+    let reopen = until + MIN_STOP_GAP;
 
     fixture.set_time(until);
     assert_eq!(
@@ -95,18 +95,18 @@ fn a_new_incident_waits_one_timelock_after_the_last_one_ends() {
 }
 
 #[test]
-fn the_gap_runs_from_a_lift_for_the_timelock_in_force() {
+fn a_longer_timelock_lengthens_the_gap_which_runs_from_a_lift() {
     let fixture = Fixture::deployed();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.advance(60);
     fixture.client.lift_stop(&fixture.admin);
     let lifted = fixture.now();
-    let timelock = MIN_TIMELOCK + DAY;
+    let timelock = MIN_STOP_GAP + DAY;
     fixture.client.set_timelock(&fixture.admin, &timelock);
 
-    fixture.set_time(lifted + MIN_TIMELOCK);
+    fixture.set_time(lifted + MIN_STOP_GAP);
     assert_eq!(
-        stop_refusal(&fixture, lifted + MIN_TIMELOCK + STOP_MAX),
+        stop_refusal(&fixture, lifted + MIN_STOP_GAP + STOP_MAX),
         PoolError::LimitExceeded
     );
 
@@ -119,6 +119,25 @@ fn the_gap_runs_from_a_lift_for_the_timelock_in_force() {
         fixture.client.stop_state().unwrap().started_at,
         lifted + timelock
     );
+}
+
+// At the shortest timelock a fix lands inside the stop that opened with it,
+// with no renewal and so no guardian.
+#[test]
+fn the_first_stop_covers_a_fix_at_the_shortest_timelock() {
+    let fixture = Fixture::deployed();
+    fixture.propose_successor();
+    fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    let executable_at = START + MIN_TIMELOCK;
+
+    fixture.set_time(executable_at);
+    assert_eq!(
+        contract_error(fixture.client.try_sweep_fees(&fixture.usdc.address())),
+        PoolError::Stopped
+    );
+    fixture.client.apply_upgrade(&fixture.admin);
+
+    assert_eq!(fixture.client.version(), fixture.text(SUCCESSOR_VERSION));
 }
 
 #[test]
@@ -138,9 +157,10 @@ fn a_renewal_reaches_the_pending_upgrade_plus_slack() {
     let fixture = Fixture::deployed();
     fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.advance(DAY);
     fixture.propose_successor();
     let cap = renewal_cap(&fixture);
-    assert_eq!(cap, START + MIN_TIMELOCK + STOP_RENEWAL_SLACK);
+    assert_eq!(cap, START + DAY + MIN_TIMELOCK + STOP_RENEWAL_SLACK);
 
     assert_eq!(stop_refusal(&fixture, cap + 1), PoolError::LimitExceeded);
     assert_eq!(
@@ -173,6 +193,7 @@ fn an_incident_renews_once() {
     let fixture = Fixture::deployed();
     fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.advance(DAY);
     fixture.propose_successor();
     let cap = renewal_cap(&fixture);
     fixture.client.stop(&fixture.admin, &(cap - 1));
@@ -185,6 +206,7 @@ fn a_re_proposal_gives_no_new_renewal() {
     let fixture = Fixture::deployed();
     fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.advance(DAY);
     fixture.propose_successor();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
 
@@ -202,11 +224,15 @@ fn a_re_proposal_gives_no_new_renewal() {
 fn a_proposal_renews_only_one_incident() {
     let fixture = Fixture::deployed();
     fixture.install_guardian();
+    // Long enough that the proposal still waits when the next incident opens.
+    fixture
+        .client
+        .set_timelock(&fixture.admin, &(MIN_STOP_GAP + DAY));
     fixture.propose_successor();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
     fixture.client.lift_stop(&fixture.admin);
-    fixture.advance(MIN_TIMELOCK);
+    fixture.advance(MIN_STOP_GAP + DAY);
     let now = fixture.now();
 
     fixture.client.stop(&fixture.admin, &(now + HOUR));
@@ -221,15 +247,18 @@ fn a_proposal_renews_only_one_incident() {
 fn a_new_proposal_can_renew_a_later_incident() {
     let fixture = Fixture::deployed();
     fixture.install_guardian();
-    fixture.propose_successor();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.advance(DAY);
+    fixture.propose_successor();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX + 1));
     fixture.client.lift_stop(&fixture.admin);
     fixture.client.cancel_upgrade(&fixture.admin);
-    fixture.advance(MIN_TIMELOCK);
+    fixture.advance(MIN_STOP_GAP);
+    fixture
+        .client
+        .stop(&fixture.admin, &(fixture.now() + STOP_MAX));
+    fixture.advance(DAY);
     fixture.propose_successor();
-    let now = fixture.now();
-    fixture.client.stop(&fixture.admin, &(now + STOP_MAX));
 
     fixture.client.stop(&fixture.admin, &renewal_cap(&fixture));
 
@@ -241,10 +270,11 @@ fn applying_the_upgrade_ends_the_stop() {
     let fixture = Fixture::deployed();
     fixture.install_guardian();
     fixture.client.stop(&fixture.admin, &(START + STOP_MAX));
+    fixture.advance(DAY);
     fixture.propose_successor();
     let cap = renewal_cap(&fixture);
     fixture.client.stop(&fixture.admin, &cap);
-    let executable_at = START + MIN_TIMELOCK;
+    let executable_at = START + DAY + MIN_TIMELOCK;
     fixture.set_time(executable_at);
 
     fixture.client.apply_upgrade(&fixture.admin);

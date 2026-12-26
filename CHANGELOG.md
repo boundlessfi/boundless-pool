@@ -2,6 +2,13 @@
 
 All notable changes to this contract. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Each version is an in-place upgrade at the same address; storage keys are only ever added.
 
+## 3.5.0 - Unreleased
+
+### Changed
+
+- The shortest upgrade timelock is 2 days, down from 7, so one 72-hour stop covers the whole wait for a fix. The longest is still 30 days, and an instance keeps the timelock it has until the admin changes it.
+- After a stop ends, a new one waits at least 7 days, or the timelock if that is longer. It was the timelock alone.
+
 ## 3.4.0 - 2026-12-06
 
 ### Added
