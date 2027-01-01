@@ -1,6 +1,6 @@
 # boundless-pool v1 specification
 
-Version 3.5.0. Stellar testnet runs 3.5.0; not yet on mainnet. Not audited.
+Version 3.5.0. Stellar testnet and mainnet run 3.5.0. Not audited.
 
 This is the document a contract engineer builds pool v1 from and an auditor reviews it against. Section 15 lists the choices where the design had more than one reasonable answer, so reviewers can challenge them, and section 14 the questions this version decided or leaves open. The scenario suite, the address matrix, the upgrade replay cases and the property tests are in `TEST-PLAN.md` beside this file.
 
@@ -35,7 +35,7 @@ It serves:
 - settlement of stalled pools by a Resolver, after a public notice, under rules agreed at create;
 - a long stop that lets anyone wind a pool down a year or more after its settlement date, as the pool set at create.
 
-It ships as an upgrade of the deployed events contract at `CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ` (mainnet), after 1.8.0 there has been drained (section 12).
+On 28 December 2026 it replaced the events contract 1.8.0 in place at `CCFVEGOQJEM47LRAJU2LHEK4KTL5VYN7AOGZ2HH2GNHAMXTILNMMJGQZ` (mainnet), after 1.8.0 there had been drained (section 12).
 
 Non-goals:
 
@@ -167,7 +167,7 @@ Rules:
 5. For a C-address authorizer the host runs its `__check_auth` with the pool's call and, in `fund`, the nested token transfer, under one approval.
 6. The admin, the Resolver and the guardian are three different addresses. A change to one of them names none of the others' addresses, whether in force or pending, so no address holds two of these roles once every change is in force.
 7. A Resolver or guardian change takes effect at its `effective_at` with no call. From then every check and read of that role uses the new address; the stored entry moves from `ResolverPending` or `GuardianPending` into `Resolver` or `Guardian` the next time that role is changed or an upgrade is applied. "The Resolver" and "the guardian" below mean the one in force.
-8. An instance starts with no guardian. On mainnet the platform proposes one while entries are still paused and unpauses only once it is in force, so the contract never holds money without one (section 15, item 53). The contract doesn't check this.
+8. An instance starts with no guardian. The platform should propose one while entries are still paused and unpause only once it is in force, so the contract never holds money without one (section 15, item 53). The contract doesn't check this. On mainnet the guardian was proposed while entries were paused, but they were unpaused before it came into force on 30 December 2026.
 
 ## 5. Storage
 
